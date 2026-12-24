@@ -2367,6 +2367,86 @@ mod tests {
     }
 
     #[test]
+    fn loose_ends_that_take_a_hub_to_257_edges_leave_a_valid_mesh() {
+        // §1.2.2: 251 input edges at vertex 0, and six loose ends that snap to it. A count
+        // of 257 reads 1 in eight bits. BMesh never returns on this net, whose two separate
+        // triangles have their edges mixed in the edge list. No fill is defined for it, so
+        // this pins only that the call returns, with a valid mesh and those two triangles.
+        use std::f64::consts::TAU;
+        let point = |x: f64, y: f64| Vec3::new(x as f32, y as f32, 0.0);
+
+        // Petals round the hub: 121 closed ones, one with a third spoke, and six whose
+        // last side ends in a vertex of its own beside the hub.
+        let petals = 128;
+        let mut positions = vec![Vec3::ZERO];
+        let mut petal_edges: Vec<[usize; 2]> = Vec::new();
+        for petal in 0..petals {
+            let rim = |along: f64| {
+                let place = petal as f64 + along;
+                let (sin, cos) = (TAU * place / petals as f64 + 0.001).sin_cos();
+                let radius = 10.0 + 0.001 * place;
+                point(radius * sin, radius * cos)
+            };
+            let first = positions.len();
+            let second = first + 1;
+            positions.extend([rim(0.0), rim(0.5)]);
+            petal_edges.extend([[0, first], [first, second]]);
+            if petal < 121 {
+                petal_edges.push([0, second]);
+            } else if petal == 121 {
+                positions.push(rim(0.75));
+                petal_edges.extend([[0, second], [second, second + 1], [0, second + 1]]);
+            } else {
+                positions.push(point(1e-6, 1e-6));
+                petal_edges.push([second, second + 1]);
+            }
+        }
+
+        let [a, b] = [40.0, 80.0].map(|center| {
+            let first = positions.len();
+            positions.extend((0..3).map(|corner| {
+                let (sin, cos) = (TAU * (corner as f64 + 0.1) / 3.0).sin_cos();
+                point(center + 3.0 * cos, 3.0 * sin)
+            }));
+            [first, first + 1, first + 2]
+        });
+        let mut endpoints = vec![
+            [a[0], a[1]],
+            [b[0], b[1]],
+            [a[1], a[2]],
+            petal_edges[0],
+            [b[1], b[2]],
+            [b[2], b[0]],
+            [a[2], a[0]],
+        ];
+        endpoints.extend(&petal_edges[1..]);
+        assert_eq!((positions.len(), endpoints.len()), (270, 392));
+
+        for (use_beauty, use_dissolve) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (mut mesh, verts, edges) = wire_mesh(&positions, &endpoints);
+            assert_eq!(mesh.vertex_disk_count_edges_capped(verts[0], 300), 251);
+            let result = mesh.triangle_fill(
+                &edges,
+                &TriangleFillParams {
+                    use_beauty,
+                    use_dissolve,
+                    normal: Some(Vec3::Z),
+                },
+            );
+            mesh.validate_topology();
+            assert_eq!(mesh.vertex_count(), positions.len());
+            assert_eq!(result.faces().len(), 2);
+            assert_eq!(result.faces(), mesh.face_keys());
+            let mut filled = face_corners(&mesh, &verts, result.faces());
+            filled.iter_mut().for_each(|corners| corners.sort());
+            filled.sort();
+            assert_eq!(filled, [a, b]);
+        }
+    }
+
+    #[test]
     fn a_repeated_buffer_edge_changes_nothing() {
         // `edges` is a set (§1): naming a side twice must not make its ends
         // junctions, which would fill the hole.

@@ -15,7 +15,8 @@ use std::ops::Range;
 
 use glam::Vec2;
 
-/// A net with this many edges at one vertex is not filled (§1.2.2).
+/// A net with this many input edges at one vertex is not filled (§1.2.2). Snaps and
+/// the sweep can still take a count further.
 const EDGE_COUNT_LIMIT: u32 = 252;
 
 /// The limit of the snap's tests (§1.2.2): on each axis between a loose end and a
@@ -60,6 +61,9 @@ pub(super) fn fill_net(positions: &[Vec2], edges: &[[u32; 2]]) -> Vec<[u32; 3]> 
     for &[first, second] in edges {
         groups.join(first, second);
     }
+    // The snap and the trim go by the true counts, and only the sweep by counts
+    // modulo 256. A vertex with 257 edges would otherwise pass for a loose end here,
+    // which has no dependable result to match (§1.2.2).
     let edges = snap_loose_ends(positions, edges, &mut edge_counts, &mut groups);
     let edge_survives = trim_dangling_chains(&edges, &mut edge_counts);
     join_overlapping_components(positions, &edge_counts, &mut groups);
@@ -274,7 +278,7 @@ struct FanEdge {
 /// One region's vertices, as a range of ranks.
 struct Region {
     ranks: Range<usize>,
-    /// Whether no vertex has more than two edges (§1.2.4).
+    /// Whether no vertex has a count above 2, modulo 256, after the trim (§1.2.4).
     is_plain: bool,
 }
 
@@ -287,7 +291,9 @@ struct Sweep {
     /// The caller's index of each vertex.
     vertices: Vec<u32>,
     positions: Vec<Vec2>,
-    edge_counts: Vec<u32>,
+    /// The edges at each vertex, modulo 256. The wrap decides which triangles come
+    /// out (§1.2.2).
+    edge_counts: Vec<u8>,
     /// Hides a vertex from the interior test.
     held: Vec<bool>,
     /// The fan of each vertex's edges, named by the lowest rank at its position.
@@ -329,6 +335,11 @@ impl Sweep {
                 .then_with(|| left.position.x.total_cmp(&right.position.x))
         });
 
+        let edge_counts: Vec<u8> = ranking
+            .iter()
+            .map(|ranked| edge_counts[ranked.vertex as usize] as u8)
+            .collect();
+
         let vertex_count = ranking.len();
         let mut rank_of = vec![u32::MAX; positions.len()];
         let mut fan_of: Vec<u32> = Vec::with_capacity(vertex_count);
@@ -345,7 +356,7 @@ impl Sweep {
             }
             let region = regions.last_mut().expect("the first vertex opens a region");
             region.ranks.end = rank + 1;
-            region.is_plain &= edge_counts[ranked.vertex as usize] <= 2;
+            region.is_plain &= edge_counts[rank] <= 2;
 
             let shares_fan =
                 same_region && previous.is_some_and(|before| before.position == ranked.position);
@@ -359,10 +370,7 @@ impl Sweep {
         let mut sweep = Self {
             vertices: ranking.iter().map(|ranked| ranked.vertex).collect(),
             positions: ranking.iter().map(|ranked| ranked.position).collect(),
-            edge_counts: ranking
-                .iter()
-                .map(|ranked| edge_counts[ranked.vertex as usize])
-                .collect(),
+            edge_counts,
             held: vec![false; vertex_count],
             fan_of,
             fan_heads: vec![NO_EDGE; vertex_count],
@@ -399,7 +407,7 @@ impl Sweep {
             if self.fan_of[rank] != fan {
                 continue;
             }
-            self.drop_leaves(fan);
+            self.drop_leaves(fan, |count| count == 1);
             let mut edge = self.fan_heads[rank];
             while edge != NO_EDGE {
                 let FanEdge { lower, next, .. } = self.edges[edge as usize];
@@ -444,7 +452,7 @@ impl Sweep {
                     }
                     self.close(left_end, right_end, region.is_plain);
                 }
-                self.drop_leaves(fan);
+                self.drop_leaves(fan, |count| count <= 1);
             }
 
             let last = self.fan_heads[rank];
@@ -536,8 +544,7 @@ impl Sweep {
         });
         self.edges[left as usize].next = added;
         self.held[inside as usize] = true;
-        self.edge_counts[apex as usize] += 1;
-        self.edge_counts[inside as usize] += 1;
+        self.raise_counts([apex, inside]);
     }
 
     /// Take `edge`, which follows `previous`, out of its fan and off the counts
@@ -547,8 +554,18 @@ impl Sweep {
             upper, lower, next, ..
         } = self.edges[edge as usize];
         self.link_after(fan, previous, next);
-        self.edge_counts[upper as usize] -= 1;
-        self.edge_counts[lower as usize] -= 1;
+        for end in [upper, lower] {
+            let count = &mut self.edge_counts[end as usize];
+            *count = count.wrapping_sub(1);
+        }
+    }
+
+    /// Count an added edge at both its ends, which may be one vertex.
+    fn raise_counts(&mut self, ends: [u32; 2]) {
+        for end in ends {
+            let count = &mut self.edge_counts[end as usize];
+            *count = count.wrapping_add(1);
+        }
     }
 
     /// Give a new triangle its closing side. In a plain region an edge that is
@@ -556,8 +573,7 @@ impl Sweep {
     /// one vertex, its count changes by two.
     fn close(&mut self, left_end: u32, right_end: u32, region_is_plain: bool) {
         if self.add_edge(left_end, right_end, false) {
-            self.edge_counts[left_end as usize] += 1;
-            self.edge_counts[right_end as usize] += 1;
+            self.raise_counts([left_end, right_end]);
             return;
         }
         if !region_is_plain {
@@ -581,11 +597,11 @@ impl Sweep {
         }
     }
 
-    /// Go through a fan once, from the left, and drop each edge that has an end with
-    /// a count of 1. A drop can leave a later edge with such an end, which then goes
-    /// too, or an earlier one, which waits for the next call. An edge from a vertex to
-    /// itself counts twice there, so it is never dropped.
-    fn drop_leaves(&mut self, fan: u32) {
+    /// Go through a fan once, from the left, and drop each edge that has an end whose
+    /// count passes `is_leaf`. A drop can leave a later edge with such an end, which
+    /// then goes too, or an earlier one, which waits for the next call. A drop lowers
+    /// no count to 0, so an end reads 0 only where its count has wrapped.
+    fn drop_leaves(&mut self, fan: u32, is_leaf: impl Fn(u8) -> bool) {
         let mut previous = NO_EDGE;
         let mut current = self.fan_heads[fan as usize];
         while current != NO_EDGE {
@@ -593,7 +609,7 @@ impl Sweep {
                 upper, lower, next, ..
             } = self.edges[current as usize];
             let ends = [upper as usize, lower as usize];
-            if ends.iter().any(|&end| self.edge_counts[end] == 1) {
+            if ends.iter().any(|&end| is_leaf(self.edge_counts[end])) {
                 self.link_after(fan, previous, next);
                 for end in ends {
                     if self.edge_counts[end] > 1 {
@@ -910,5 +926,128 @@ mod tests {
                 }
             }
         }
+    }
+
+    // The nets below have a vertex whose edge count passes 255 (§1.2.2).
+
+    fn on_circle(degrees: f32, radius: f32) -> Vec2 {
+        Vec2::from_angle(degrees.to_radians()) * radius
+    }
+
+    /// Triangles all round a hub, vertex 0, that share nothing else. Triangle `i` is
+    /// `[0, 2 * i + 1, 2 * i + 2]`. The last `loose` of them end in a vertex of their
+    /// own at the hub's position, which the snap joins to the hub.
+    fn hub_of_triangles(closed: u32, loose: u32) -> (Vec<Vec2>, Vec<[u32; 2]>) {
+        let spokes = 2 * (closed + loose);
+        let mut positions = vec![Vec2::ZERO];
+        positions.extend(
+            (0..spokes).map(|spoke| on_circle(0.3 + 360.0 * spoke as f32 / spokes as f32, 10.0)),
+        );
+        let mut edges = Vec::new();
+        for triangle in 0..closed + loose {
+            let [first, second] = [2 * triangle + 1, 2 * triangle + 2];
+            let last = if triangle < closed {
+                0
+            } else {
+                positions.push(Vec2::ZERO);
+                positions.len() as u32 - 1
+            };
+            edges.extend([[0, first], [first, second], [second, last]]);
+        }
+        (positions, edges)
+    }
+
+    fn sorted_corners(mut fill: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
+        fill.iter_mut().for_each(|corners| corners.sort_unstable());
+        fill.sort_unstable();
+        fill
+    }
+
+    #[test]
+    fn a_hub_that_loose_ends_take_to_256_edges_is_no_junction() {
+        // 251 input edges at the hub, and 256 or 258 after the snap, which read 0
+        // and 2. The region is then plain and the gaps stay empty.
+        for (closed, loose) in [(123, 5), (122, 7)] {
+            let (positions, edges) = hub_of_triangles(closed, loose);
+            assert_eq!(edges.iter().filter(|ends| ends.contains(&0)).count(), 251);
+            let fill = sorted_corners(fill_net(&positions, &edges));
+            let expected: Vec<[u32; 3]> = (0..closed + loose)
+                .map(|triangle| [0, 2 * triangle + 1, 2 * triangle + 2])
+                .collect();
+            assert_eq!(fill.len(), expected.len(), "with {loose} loose ends");
+            assert_eq!(fill, expected);
+        }
+    }
+
+    /// A hub, vertex 0, under three needles: triangles with a peak above the hub and
+    /// two ends below it, which hold no vertex but the hub. Unless a count wraps, the
+    /// sweep splices each peak to the hub, which leaves the hub two more edges and
+    /// gives the triangles `NEEDLE_FILL`. The hub's own edges all go down: two triangles with a common
+    /// side, then `lone_triangles` that share only the hub, a wide one leftmost.
+    /// Returns the net and the number of the hub's input edges.
+    fn hub_under_needles(lone_triangles: u32) -> (Vec<Vec2>, Vec<[u32; 2]>, usize) {
+        let mut positions = vec![Vec2::ZERO];
+        let mut edges = Vec::new();
+        for tilt in [0.0, -10.0, 12.0] {
+            let left = positions.len() as u32;
+            positions
+                .extend([269.0, 90.0, 271.0].map(|degrees: f32| on_circle(degrees + tilt, 10.0)));
+            edges.extend([[left, left + 1], [left + 1, left + 2], [left + 2, left]]);
+        }
+        let mut add_spokes = |degrees: &[f32]| {
+            let first = positions.len() as u32;
+            positions.extend(degrees.iter().map(|&degrees| on_circle(degrees, 10.0)));
+            let last = positions.len() as u32 - 1;
+            edges.extend((first..=last).map(|spoke| [0, spoke]));
+            edges.extend((first..last).map(|spoke| [spoke, spoke + 1]));
+        };
+        add_spokes(&[290.0, 300.0, 310.0]);
+        add_spokes(&[184.0, 215.0]);
+        for triangle in 1..lone_triangles {
+            let start = 216.0 + 0.2 * triangle as f32;
+            add_spokes(&[start, start + 0.1]);
+        }
+        let hub_edges = edges.iter().filter(|ends| ends.contains(&0)).count();
+        (positions, edges, hub_edges)
+    }
+
+    const NEEDLE_FILL: [[u32; 3]; 6] = [
+        [1, 2, 0],
+        [0, 2, 3],
+        [4, 5, 0],
+        [0, 5, 6],
+        [7, 8, 0],
+        [0, 8, 9],
+    ];
+
+    #[test]
+    fn a_splice_that_wraps_its_own_count_to_zero_is_dropped() {
+        // §1.2.4: the hub has 251 input edges, two needles take it to 255, and the
+        // splice from the third peak to 256. The drop after that step takes the
+        // splice's edge away again, so the peak's triangle comes out whole. The hub's
+        // fan has 255 edges and its count reads 0, which does not empty it before
+        // its first step, so each neighbouring pair gives a triangle.
+        let (positions, edges, hub_edges) = hub_under_needles(124);
+        assert_eq!(hub_edges, 251);
+        let fill = fill_net(&positions, &edges);
+        assert_eq!(fill[..4], NEEDLE_FILL[..4]);
+        assert_eq!(fill[4], [7, 8, 9]);
+        assert_eq!(fill.len(), 5 + 254);
+        assert!(fill[5..].iter().all(|&[_, apex, _]| apex == 0));
+    }
+
+    #[test]
+    fn a_splice_that_wraps_the_apex_count_to_zero_empties_the_fan() {
+        // §1.2.4: 255 edges at the hub when its fan is due. The small triangle inside
+        // the fan's first candidate then takes a splice. Its own fan comes later.
+        let (mut positions, mut edges, hub_edges) = hub_under_needles(123);
+        assert_eq!(hub_edges, 249);
+        let top = positions.len() as u32;
+        positions.extend([(-5.0, -1.5), (-5.5, -2.0), (-4.5, -2.1)].map(Vec2::from));
+        edges.extend([[top, top + 1], [top + 1, top + 2], [top + 2, top]]);
+        let fill = fill_net(&positions, &edges);
+        assert_eq!(fill.len(), NEEDLE_FILL.len() + 1);
+        assert_eq!(fill[..NEEDLE_FILL.len()], NEEDLE_FILL);
+        assert_eq!(fill[NEEDLE_FILL.len()], [top + 1, top, top + 2]);
     }
 }
