@@ -32,16 +32,10 @@ const IN_GEOM_EDGES: u8 = 0;
 const IN_SPLIT_EDGES: u8 = 1;
 const IN_INNER_EDGES: u8 = 2;
 
-/// Bits on the operator's vert op-flag layer, read by the generic strip (§7.1)
-/// alone; a template reads its rim by position (§7.0.3).
-///
-/// - `MIDPOINT` — a vert §3 cut into an input edge.
-/// - `PASS_THREE_VERT` — an inner vert a template cut into an edge it had laid.
-///   That edge can lie across a face still waiting, so the vert marks a rim that
-///   changed after pass two. It is a `geom_inner.out` member too (§1), so the
-///   output mark cannot tell the two apart.
-const MIDPOINT: u8 = 1;
-const PASS_THREE_VERT: u8 = 2;
+/// Bit on the operator's vert op-flag layer: this call made the vert, in pass two or
+/// in a fill (§3.1). Only the generic strip (§7.1) reads it; a template reads its rim
+/// by position (§7.0.3).
+const CUT_VERT: u8 = 0;
 
 /// Strategy for the quad-with-two-adjacent-cut-edges re-split
 /// ([`SUBDIVIDE_EDGES.md`](../../../../bmesh-guides/operators/SUBDIVIDE_EDGES.md)
@@ -653,40 +647,15 @@ impl Template {
 #[derive(Copy, Clone, Debug)]
 struct FaceRecord {
     face: FaceKey,
-    /// `None` leaves the face to the fallback (§4.3).
-    template: Option<Template>,
+    /// The matched template and the corner its pattern starts at (§4.2): the one before
+    /// the run of cut edges, or the face's first corner when every edge is cut. `None`
+    /// leaves the face to the fallback (§4.3).
+    template: Option<(Template, VertexKey)>,
     /// Corner count before any edge was cut.
     pre_len: usize,
     /// How many of the face's ring edges are input edges — the **true** count.
     /// The flat-corner guard gates the record *decision*, never this value (§4.4).
     cut_count: usize,
-    /// For a template, the corner its pattern starts at (§4.2): the one before the
-    /// run of cut edges, or the face's first corner when every edge is cut. For a
-    /// fallback face, the corner before its first cut edge.
-    anchor: VertexKey,
-}
-
-impl FaceRecord {
-    /// §7.0.3 — the corner count pass two leaves the face with.
-    fn expected_len(&self, cuts: u32) -> usize {
-        self.pre_len + cuts as usize * self.cut_count
-    }
-}
-
-/// §7.1 — a strip face's rim, counted.
-struct RimCensus {
-    corner_count: usize,
-    run_count: usize,
-    /// Every cut-vert run is exactly `cuts` long.
-    runs_uniform: bool,
-    has_anchor: bool,
-}
-
-/// §7.1 — a two-cut face's rim, read as the strip sees it: the two cut-vert runs
-/// in loop order.
-struct TwoCutRuns {
-    run_a: SmallVec<[VertexKey; 4]>,
-    run_b: SmallVec<[VertexKey; 4]>,
 }
 
 impl LoopMesh {
@@ -746,7 +715,7 @@ impl LoopMesh {
         self.pop_edge_op_flag_layer(cut_layer);
         let mut geom = self.push_geom_recorder(guard_layer, &records);
 
-        let midpoint_layer = self.push_vert_op_flag_layer();
+        let cut_vert_layer = self.push_vert_op_flag_layer();
 
         // ---- Pass two: per-edge midpoint insertion (§3) ----
         // Each input edge is split once at t = 0.5. The edge_split wrapper does
@@ -762,7 +731,7 @@ impl LoopMesh {
                 self.place_new_vert(m, 0.5, ends, &mut placement);
                 placement.stage_edge_ends(near, far, ends);
             }
-            self.vert_op_flag_set(midpoint_layer, m, MIDPOINT);
+            self.vert_op_flag_set(cut_vert_layer, m, CUT_VERT);
             // §1 — the midpoint and the two edge-halves (`edge` survives as the
             // near-side half, `e_new` is the far-side half) populate geom_split.
             geom.record_split(self, m, edge, e_new);
@@ -773,19 +742,21 @@ impl LoopMesh {
         // ---- Pass three: apply the recorded patterns (§4.4) ----
         // Last-recorded-first. One face's connect can carve another (§7.0.1), so
         // the order is observable in the output mesh, not just in slot ordering.
+        let mut longest_strip_rim = 0;
         for record in records.iter().rev() {
             self.resplit_face(
                 record,
-                midpoint_layer,
+                cut_vert_layer,
                 guard_layer,
                 &mut placement,
                 &mut geom,
+                &mut longest_strip_rim,
             );
         }
         self.apply_placement(&mut placement);
 
         self.pop_face_op_flag_layer(guard_layer);
-        self.pop_vert_op_flag_layer(midpoint_layer);
+        self.pop_vert_op_flag_layer(cut_vert_layer);
         self.pop_edge_op_flag_layer(geom.edge_layer);
         SubdivideResult::Ran(geom.geom)
     }
@@ -1014,10 +985,7 @@ impl LoopMesh {
                 continue;
             }
 
-            let anchor = match template {
-                Some(_) => run_start.unwrap_or(before_first_cut),
-                None => before_first_cut,
-            };
+            let anchor = run_start.unwrap_or(before_first_cut);
 
             // §7.1.5 — nothing about the fallback's dropped-connect verdict may
             // be carried on the record: it is a query against the *live* mesh at
@@ -1026,10 +994,9 @@ impl LoopMesh {
             // longer exists later. Each is read where its inputs are still true.
             records.push(FaceRecord {
                 face,
-                template,
+                template: template.map(|template| (template, anchor)),
                 pre_len,
                 cut_count: cut_sides.len(),
-                anchor,
             });
         }
 
@@ -1093,6 +1060,7 @@ impl LoopMesh {
         guard_layer: crate::op_flags::FaceOpFlagLayer,
         placement: &mut Placement,
         geom: &mut GeomRecorder,
+        longest_strip_rim: &mut usize,
     ) {
         // §9.3 — `use_only_quads` and the two gates below stop the *pattern*, not the
         // record: the face keeps its re-split mark (§4.4) and its rim cut verts.
@@ -1100,10 +1068,15 @@ impl LoopMesh {
         if params.use_only_quads && record.pre_len != 4 {
             return;
         }
-        let Some(template) = record.template else {
+        let Some((template, anchor)) = record.template else {
             // §4.3 — a template-less face with any other cut count stays one n-gon.
             if record.cut_count == 2 {
-                self.resplit_strip_face(record, layer, guard_layer, params.cuts, geom);
+                debug_assert!(
+                    !self.face_op_flag_test(guard_layer, record.face, FLAT_CORNER),
+                    "a guarded template-less face is never recorded (§4.3.1)"
+                );
+                let cuts = params.cuts as usize;
+                self.two_edge_strip(record.face, cuts, layer, longest_strip_rim, geom);
             }
             return;
         };
@@ -1120,7 +1093,7 @@ impl LoopMesh {
             return;
         }
 
-        let rim = &self.rim_after(record.face, record.anchor);
+        let rim = &self.rim_after(record.face, anchor);
         match template {
             Template::TriOneEdge => self.tri_one_edge_fan(rim, cuts),
             Template::TriFill => self.tri_lattice_fill(rim, cuts, layer, placement, geom),
@@ -1243,82 +1216,83 @@ impl LoopMesh {
     /// §6.2 (two-edge triangle) describe — three sightings of this one path, not
     /// three templates.
     ///
-    /// `rim` is the face's post-cut loop cycle as `(vert, is_pass_two_cut_vert)`.
-    /// Its cut verts form two contiguous runs, `a_1..a_N` (the one that comes
-    /// first in loop order, reading from an original corner) and `b_1..b_N`. The
-    /// runs face each other *antiparallel* around the rim, so they zip
-    /// **outside-in** — `a_i` with `b_{N+1-i}` — for `N` connects that do not
-    /// cross, and hence `N + 1` fragments for every `N` and every face size when
-    /// every connect is laid. No hub, no median tie-break, no odd/even asymmetry
-    /// (contrast §9.5.3.1's fan).
+    /// The two runs of cut verts are found on the rim as it is now, whatever an earlier
+    /// fill did to it ([`Self::strip_run_starts`]). They face each other *antiparallel*
+    /// around the rim, so they zip **outside-in** — `a_i` with `b_{N+1-i}` — for `N`
+    /// connects that do not cross. No hub, no median tie-break, no odd/even asymmetry
+    /// (contrast §9.5.3.1's fan). On an altered rim a pair takes whatever is at its two
+    /// positions, an original corner included.
     ///
     /// Every connect is a split of the **parent face handle itself** — the
     /// fallback deliberately does *not* go through the §7.0 fewest-corners
     /// carrier search, which ranges over the whole mesh and would substitute a
-    /// neighbour's fragment for the parent (§7.1). That is sound because the
-    /// outside-in pairing leaves the parent holding the *inner band* after each
-    /// split: the split retains the input face on the `l_a -> l_b` side
-    /// (RADIAL_EDGE_STRUCTURE.md §8.3) and `a_i` is issued as `l_a`, so the side
-    /// the parent keeps is the one still carrying every remaining pair. Swap the
-    /// two arguments and the parent keeps the outer band, where the remaining
-    /// pairs are not.
+    /// neighbour's fragment for the parent (§7.1). `a_i` is issued first, so the parent
+    /// keeps the *inner band* (RADIAL_EDGE_STRUCTURE.md §8.3), the side that carries
+    /// every remaining pair of an unaltered rim. Swap the two and it keeps the outer
+    /// band, where the remaining pairs are not.
     ///
-    /// §7.1.1 — each of the `N` candidate pairs then carries its own
-    /// **dropped-connect precondition**, and it is the fallback's substitute for
-    /// §7.0's no-op-when-absent rule: the connect is laid iff **no face other
-    /// than this one currently carries both of its endpoints as corners**
-    /// ([`Self::another_face_carries_both`]). The `N` queries are independent —
-    /// a co-occupying neighbour can shatter *between* two pairs of one face — so
-    /// the face comes out with `N + 1 - dropped` fragments, any value in
-    /// `[1, N + 1]`. A per-face boolean is wrong here however it is computed, and
-    /// so is sampling one pair and generalising (§7.1.2 / §7.1.3).
+    /// §7.1.1 — each pair carries its own **dropped-connect precondition**: the connect
+    /// is laid iff **no face other than this one currently carries both of its endpoints
+    /// as corners** ([`Self::another_face_carries_both`]). The `N` queries are
+    /// independent, so a per-face boolean is wrong here however it is computed, and so is
+    /// sampling one pair and generalising (§7.1.2 / §7.1.3).
     ///
-    /// Caller obligations, all settled before the call: the §4.3.1 flat-corner
-    /// guard, and [`Self::resplit_strip_face`]'s checks on the rim.
+    /// `longest_rim` is the most corners a strip face has had at its turn in this call.
+    /// It decides a rim whose first pair reads one position past the end: after a longer
+    /// one the other pairs are laid, and otherwise nothing is.
     fn two_edge_strip(
         &mut self,
         face: FaceKey,
-        rim: &[(VertexKey, bool)],
+        cuts: usize,
+        layer: crate::op_flags::VertOpFlagLayer,
+        longest_rim: &mut usize,
         geom: &mut GeomRecorder,
     ) {
-        let Some(runs) = Self::two_cut_runs(rim) else {
-            debug_assert!(
-                false,
-                "the strip fires only on a face with two cut-vert runs"
-            );
+        let mut rim: SmallVec<[(VertexKey, bool); 12]> = SmallVec::new();
+        let mut it = self.face_loops(face);
+        while let Some(l) = it.next(self) {
+            let vert = self.loops.get(l).vertex;
+            rim.push((vert, self.vert_op_flag_test(layer, vert, CUT_VERT)));
+        }
+        let len = rim.len();
+        let after_longer_rim = *longest_rim > len;
+        *longest_rim = len.max(*longest_rim);
+
+        let (run_a, run_b) = Self::strip_run_starts(&rim, cuts);
+        let end_b = run_b + cuts;
+        let first_pair = if run_a < len && end_b <= len {
+            1
+        } else if end_b <= len + 1 && after_longer_rim {
+            2
+        } else {
+            // §7.1 defines no result here.
             return;
         };
-        debug_assert_eq!(
-            runs.run_a.len(),
-            runs.run_b.len(),
-            "both cut edges carry the same number of cut verts"
-        );
-        let n = runs.run_a.len();
 
-        for i in 0..n {
-            let (cut_vert_a, cut_vert_b) = (runs.run_a[i], runs.run_b[n - 1 - i]);
+        for pair in first_pair..=cuts {
+            let (vert_a, _) = rim[(run_a + pair - 1) % len];
+            let (vert_b, _) = rim[run_b + cuts - pair];
 
             // §7.1.1 — the query is asked here, of the mesh as it stands: every
             // earlier-applied face of pass three has re-split by now, and its
             // fragments count. §7.1.4 licenses asking it per connect rather than
-            // once on arrival — the fragments this face's own earlier connects
-            // minted carry only cut verts *outward* of the pair being tested, so
-            // they can never change a later pair's verdict.
-            if self.another_face_carries_both(face, cut_vert_a, cut_vert_b) {
+            // once on arrival.
+            if self.another_face_carries_both(face, vert_a, vert_b) {
                 continue;
             }
 
-            let Some((_fragment, connect)) = self.face_split(face, cut_vert_a, cut_vert_b) else {
-                // Not a documented no-op on this path (contrast `template_connect`,
-                // §7.0.2): the parent keeps the inner band — merged across any
-                // dropped pairs, but still holding every remaining pair as a
-                // diagonal. A refusal here means the retention convention or the
-                // argument order broke.
+            // Refused when the two were neighbours on the rim as found, or are one vert.
+            // Only an altered rim has such neighbours. A pair that an earlier one made
+            // neighbours was dropped above, since the piece cut off holds both.
+            let Some((_fragment, connect)) = self.face_split(face, vert_a, vert_b) else {
                 debug_assert!(
-                    false,
-                    "the parent's inner band holds every remaining pair non-adjacent"
+                    vert_a == vert_b
+                        || run_a == run_b
+                        || run_a == len
+                        || !(0..cuts).all(|i| rim[(run_a + i) % len].1 && rim[(run_b + i) % len].1),
+                    "two whole runs give no pair of neighbours"
                 );
-                return;
+                continue;
             };
             // §1 rule 3 / §7.1 / §9.5.3.3 Output-slot note: the strip is the
             // one non-grid path that marks a connecting *edge* inner. Its
@@ -1327,6 +1301,29 @@ impl LoopMesh {
             // yields geom_inner.out = {2N verts, N edges, 0 faces}.
             geom.record_inner_edge(self, connect);
         }
+    }
+
+    /// §7.1 — where a strip face's two runs of cut verts start on `rim`, which pairs each
+    /// corner with whether it is a cut vert. The second is looked for first where it
+    /// starts if one corner separates the runs, and a cut vert there is taken even if it
+    /// is not the first of its run. On an altered rim it can be the first run again.
+    ///
+    /// No run starts when every corner is a cut vert, or none is. The first is then given
+    /// as one past the end of the rim.
+    fn strip_run_starts(rim: &[(VertexKey, bool)], cuts: usize) -> (usize, usize) {
+        let len = rim.len();
+        let is_cut = |position: usize| rim[position % len].1;
+        let starts_run = |position: usize| is_cut(position) && !is_cut(position + len - 1);
+
+        let Some(run_a) = (0..len).find(|&position| starts_run(position)) else {
+            return (len, (cuts + usize::from(is_cut(0))) % len);
+        };
+        let adjacent = run_a + cuts + 1;
+        if is_cut(adjacent) {
+            return (run_a, adjacent % len);
+        }
+        let run_b = (adjacent + 1..adjacent + len).find(|&position| starts_run(position));
+        (run_a, run_b.map_or(run_a, |position| position % len))
     }
 
     /// §7.1.1 — the fallback's dropped-connect precondition, taken literally: does
@@ -1360,41 +1357,6 @@ impl LoopMesh {
         false
     }
 
-    /// Locate the two contiguous cut-vert runs of a two-cut face on its post-cut
-    /// `rim`, in loop order from an original corner.
-    ///
-    /// `None` when the rim carries anything other than exactly two runs.
-    fn two_cut_runs(rim: &[(VertexKey, bool)]) -> Option<TwoCutRuns> {
-        let n = rim.len();
-        let start = rim.iter().position(|(_, is_cut)| !*is_cut)?;
-
-        let mut runs: SmallVec<[SmallVec<[VertexKey; 4]>; 2]> = SmallVec::new();
-        let mut in_run = false;
-        for i in 0..n {
-            let (vert, is_cut) = rim[(start + i) % n];
-            if is_cut {
-                if !in_run {
-                    if runs.len() == 2 {
-                        return None;
-                    }
-                    runs.push(SmallVec::new());
-                    in_run = true;
-                }
-                let last = runs.len() - 1;
-                runs[last].push(vert);
-            } else {
-                in_run = false;
-            }
-        }
-        if runs.len() != 2 {
-            return None;
-        }
-
-        let run_b = runs.pop().expect("two runs");
-        let run_a = runs.pop().expect("two runs");
-        Some(TwoCutRuns { run_a, run_b })
-    }
-
     /// §9.5.3.6, `INNERVERT` — join each pair of cuts, from the one nearest the
     /// shared corner outward, cut each join at its middle (`c_i`), and chain the
     /// inner verts to the far corner. 1 quad -> `2N + 1` pieces.
@@ -1422,7 +1384,7 @@ impl LoopMesh {
             // The split adds a corner to *every* face on the edge, and one of them can
             // be a strip face still waiting: the carrier search is not confined to this
             // quad (§7.0.1).
-            self.vert_op_flag_set(layer, inner, PASS_THREE_VERT);
+            self.vert_op_flag_set(layer, inner, CUT_VERT);
             // §9.0 — displaced from the rim verts the edge joins, which the end of
             // pass two has already moved.
             if placement.moves_verts() {
@@ -1497,7 +1459,7 @@ impl LoopMesh {
         self.pop_edge_op_flag_layer(cut_layer);
         let mut geom = self.push_geom_recorder(guard_layer, &records);
 
-        let midpoint_layer = self.push_vert_op_flag_layer();
+        let cut_vert_layer = self.push_vert_op_flag_layer();
 
         // Pass two: per-edge N-evenly-spaced split (§3.3). Each input edge is
         // split into N+1 segments by inserting N midpoints at t = i/(N+1). A
@@ -1517,7 +1479,7 @@ impl LoopMesh {
                 placement.stage_edge_ends(near, far, ends);
             }
             for &m in &mids {
-                self.vert_op_flag_set(midpoint_layer, m, MIDPOINT);
+                self.vert_op_flag_set(cut_vert_layer, m, CUT_VERT);
                 // §1 — every rim midpoint is both a split vert and an inner vert.
                 geom.record_split_vert(m);
             }
@@ -1539,105 +1501,23 @@ impl LoopMesh {
 
         // ---- Pass three: apply the recorded §9.5 patterns, last-recorded-first
         // (§4.4 / §7.0.3(a)). ----
+        let mut longest_strip_rim = 0;
         for record in records.iter().rev() {
             self.resplit_face(
                 record,
-                midpoint_layer,
+                cut_vert_layer,
                 guard_layer,
                 &mut placement,
                 &mut geom,
+                &mut longest_strip_rim,
             );
         }
         self.apply_placement(&mut placement);
 
-        self.pop_vert_op_flag_layer(midpoint_layer);
+        self.pop_vert_op_flag_layer(cut_vert_layer);
         self.pop_face_op_flag_layer(guard_layer);
         self.pop_edge_op_flag_layer(geom.edge_layer);
         SubdivideResult::Ran(geom.geom)
-    }
-
-    /// Count a strip face's rim in one allocation-free walk rooted at an original
-    /// corner: how many original corners it carries, how many contiguous cut-vert
-    /// runs, whether every run is exactly `cuts` long, and whether the recorded
-    /// anchor is still a corner. `None` for an all-cut-vert rim.
-    fn rim_census(rim: &[(VertexKey, bool)], anchor: VertexKey, cuts: usize) -> Option<RimCensus> {
-        let n = rim.len();
-        let start = rim.iter().position(|(_, is_cut)| !*is_cut)?;
-
-        let mut census = RimCensus {
-            corner_count: 0,
-            run_count: 0,
-            runs_uniform: true,
-            has_anchor: false,
-        };
-        let mut run_len = 0usize;
-        for i in 0..n {
-            let (vert, is_cut) = rim[(start + i) % n];
-            if is_cut {
-                if run_len == 0 {
-                    census.run_count += 1;
-                }
-                run_len += 1;
-            } else {
-                if run_len != 0 {
-                    census.runs_uniform &= run_len == cuts;
-                    run_len = 0;
-                }
-                census.corner_count += 1;
-                census.has_anchor |= vert == anchor;
-            }
-        }
-        // Rooted at a corner, so a run still open here is the one that closes the
-        // cycle back to it.
-        if run_len != 0 {
-            census.runs_uniform &= run_len == cuts;
-        }
-        Some(census)
-    }
-
-    /// §7.1 / §9.5.3.3 — re-split a two-cut face that no template claimed: the
-    /// two-opposite-edge quad, the `STRAIGHT_CUT` two-adjacent quad, the two-edge
-    /// triangle, the two-edge n-gon. It lays nothing on a rim that pass three has
-    /// changed.
-    fn resplit_strip_face(
-        &mut self,
-        record: &FaceRecord,
-        layer: crate::op_flags::VertOpFlagLayer,
-        guard_layer: crate::op_flags::FaceOpFlagLayer,
-        cuts: u32,
-        geom: &mut GeomRecorder,
-    ) {
-        let face = record.face;
-        debug_assert!(
-            !self.face_op_flag_test(guard_layer, face, FLAT_CORNER),
-            "a guarded template-less face is never recorded (§4.3.1)"
-        );
-        if self.face_len(face) != record.expected_len(cuts) {
-            return;
-        }
-
-        let mut rim: SmallVec<[(VertexKey, bool); 12]> = SmallVec::new();
-        let mut it = self.face_loops(face);
-        while let Some(l) = it.next(self) {
-            let v = self.loops.get(l).vertex;
-            if self.vert_op_flag_test(layer, v, PASS_THREE_VERT) {
-                return;
-            }
-            rim.push((v, self.vert_op_flag_test(layer, v, MIDPOINT)));
-        }
-
-        // §7.1 gives a strip face no anchor. The check stays because it rejects nothing
-        // the others pass: a rim that lost a corner is shorter or has an inner vert.
-        let Some(census) = Self::rim_census(&rim, record.anchor, cuts as usize) else {
-            return;
-        };
-        if census.corner_count == record.pre_len
-            && census.run_count == record.cut_count
-            && census.runs_uniform
-            && census.has_anchor
-        {
-            self.two_edge_strip(face, &rim, geom);
-        }
     }
 
     /// Lay one connect of a grid fill and record what it made: the edge and the
@@ -1682,7 +1562,7 @@ impl LoopMesh {
             let (node, piece) = self.edge_split(bar, near, 1.0 / (cuts - done + 1) as f32);
             // The cut adds a corner to every face on the bar, and one of them can be
             // a strip face still waiting (§7.0.1).
-            self.vert_op_flag_set(layer, node, PASS_THREE_VERT);
+            self.vert_op_flag_set(layer, node, CUT_VERT);
             geom.record_inner_vert(node);
             geom.record_inner_edge(self, piece);
             if let Some(ends) = &ends {
@@ -5674,9 +5554,10 @@ mod tests {
         // applied first. Its corner cut `m_ab - m_bc` lands on the triangle, whose
         // rim loses `b` and gains the quad's inner vert: five corners again.
         //
-        // The triangle is a strip face, and the strip lays nothing on a rim that holds
-        // an inner vert. Its connect would be dropped in any case (§7.1.1): the quad
-        // carries both verts too. V 7 / E 9 / F 3.
+        // The triangle is a strip face, and its rim reads `m_bc, inner, m_ab`. The strip
+        // looks for the second run two positions on from the first, so it pairs the two
+        // midpoints. It drops the pair (§7.1.1): the quad carries both verts.
+        // V 7 / E 9 / F 3.
         let (mut mesh, [_a, _b, _c, _d], e_ab, e_bc) = triangle_quad_shared_two_edges();
 
         let geom = match mesh.subdivide_edges(
@@ -7746,45 +7627,50 @@ mod tests {
         (mesh, verts, first, sides)
     }
 
+    /// The quad `(v0, v1, v2, v3)` and a second face on `neighbour`'s verts, each ring
+    /// turned by `start`.
+    fn quad_beside(neighbour: &[usize], start: usize, quad_first: bool) -> LoopMesh {
+        let mut mesh = LoopMesh::new();
+        let verts = [
+            Vec3::Y,
+            Vec3::new(0.2, 0.0, 0.0),
+            Vec3::NEG_Y,
+            Vec3::NEG_X,
+            Vec3::X,
+            Vec3::new(1.0, -1.0, 0.5),
+            Vec3::new(0.5, -2.0, 1.0),
+        ]
+        .map(|position| mesh.create_vertex(position));
+        let mut rings = [&[0, 1, 2, 3][..], neighbour].map(|ring| {
+            let mut ring: Vec<VertexKey> = ring.iter().map(|&index| verts[index]).collect();
+            let first = start % ring.len();
+            ring.rotate_left(first);
+            ring
+        });
+        if !quad_first {
+            rings.swap(0, 1);
+        }
+        for ring in &rings {
+            mesh.face_create_verts(ring, FaceCreateFlags::NONE);
+        }
+        mesh
+    }
+
     /// Two faces on the edges `v0-v1` and `v1-v2`, in every winding, first corner and
     /// set of cut edges: no altered, short or refused rim may panic.
     #[test]
     fn templates_never_panic_on_an_altered_rim() {
-        let build = |neighbour: &[usize], start: usize, quad_first: bool| {
-            let mut mesh = LoopMesh::new();
-            let verts = [
-                Vec3::Y,
-                Vec3::new(0.2, 0.0, 0.0),
-                Vec3::NEG_Y,
-                Vec3::NEG_X,
-                Vec3::X,
-            ]
-            .map(|position| mesh.create_vertex(position));
-            let mut rings = [&[0, 1, 2, 3][..], neighbour].map(|ring| {
-                let mut ring: Vec<VertexKey> = ring.iter().map(|&index| verts[index]).collect();
-                let first = start % ring.len();
-                ring.rotate_left(first);
-                ring
-            });
-            if !quad_first {
-                rings.swap(0, 1);
-            }
-            for ring in &rings {
-                mesh.face_create_verts(ring, FaceCreateFlags::NONE);
-            }
-            mesh
-        };
         let neighbours: [&[usize]; 4] = [&[1, 0, 4, 2], &[2, 4, 0, 1], &[1, 0, 2], &[2, 0, 1]];
         let [inner_vert, path, fan] = CORNER_TYPES;
         let corner_types = [inner_vert, path, fan, QuadCornerType::StraightCut];
         let mut runs = 0;
         for neighbour in neighbours {
             for (quad_first, start) in (0..4).flat_map(|start| [(true, start), (false, start)]) {
-                let edge_count = build(neighbour, start, quad_first).edge_count();
+                let edge_count = quad_beside(neighbour, start, quad_first).edge_count();
                 for cut_set in 1u32..1 << edge_count {
                     for corner_type in corner_types {
                         for cuts in 1..=3 {
-                            let mut mesh = build(neighbour, start, quad_first);
+                            let mut mesh = quad_beside(neighbour, start, quad_first);
                             let mut sides = mesh.edge_keys();
                             let mut bit = 0;
                             sides.retain(|_| {
@@ -7804,6 +7690,309 @@ mod tests {
             2 * 8 * 12 * (63 + 31),
             "every edge is in some cut set"
         );
+    }
+
+    // ---- §7.1: the strip on a rim a neighbour altered ----
+
+    /// Adds `copies` of an octagon that touches nothing else, on the same corners, and
+    /// returns two of its edges to cut. Its rim is longer than any other here. A lone
+    /// copy is stripped, and two drop each other's connects.
+    fn add_spare_strip(mesh: &mut LoopMesh, copies: usize) -> Vec<EdgeKey> {
+        if copies == 0 {
+            return Vec::new();
+        }
+        let ring: Vec<VertexKey> = (0..8)
+            .map(|corner| {
+                let (sin, cos) = (corner as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                mesh.create_vertex(Vec3::new(10.0 + cos, sin, 0.0))
+            })
+            .collect();
+        for _ in 0..copies {
+            mesh.face_create_verts(&ring, FaceCreateFlags::NONE);
+        }
+        [[0, 1], [4, 5]]
+            .map(|[a, b]| mesh.query_edge_exists(ring[a], ring[b]).unwrap())
+            .to_vec()
+    }
+
+    /// §7.1's worked example after the call.
+    struct CarvedTriangle {
+        mesh: LoopMesh,
+        corners: [VertexKey; 4],
+        p: Vec<VertexKey>,
+        q: Vec<VertexKey>,
+        /// The strip's connects on the triangle, in the order they were laid.
+        connects: Vec<[VertexKey; 2]>,
+    }
+
+    /// The triangle `(v0, v1, v2)`, its ring starting at corner `first`, then the quad
+    /// `(v0, v1, v2, v3)`, with `v0-v1`, `v1-v2` and `v3-v0` cut. The quad goes first and
+    /// cuts `v1` off the triangle. Spare strips built `after` the quad have their turn
+    /// before the triangle's, and those built `before` it after.
+    fn carved_triangle(first: usize, cuts: usize, [before, after]: [usize; 2]) -> CarvedTriangle {
+        let mut mesh = LoopMesh::new();
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y]
+            .map(|position| mesh.create_vertex(position));
+        let [v0, v1, v2, v3] = corners;
+        let [e01, e12, _, _, e30] = [[v0, v1], [v1, v2], [v2, v0], [v2, v3], [v3, v0]]
+            .map(|ends| mesh.create_edge(ends, EdgeCreateFlags::NONE));
+
+        let mut sides = vec![e01, e12, e30];
+        sides.extend(add_spare_strip(&mut mesh, before));
+        let mut ring = [v0, v1, v2];
+        ring.rotate_left(first);
+        mesh.face_create_verts(&ring, FaceCreateFlags::NONE);
+        mesh.face_create_verts(&corners, FaceCreateFlags::NONE);
+        sides.extend(add_spare_strip(&mut mesh, after));
+
+        let geom = ran(mesh.subdivide_edges(&sides, SubdivideParams::default().cuts(cuts as u32)));
+        mesh.validate_topology();
+
+        let p = geom.verts[..cuts].to_vec();
+        let q = geom.verts[cuts..2 * cuts].to_vec();
+        let on_triangle =
+            |vert: &VertexKey| corners.contains(vert) || p.contains(vert) || q.contains(vert);
+        let connects = geom
+            .inner_edges
+            .iter()
+            .map(|&edge| mesh.edge_vert_keys(edge))
+            .filter(|ends| ends.iter().all(on_triangle))
+            .collect();
+        CarvedTriangle {
+            mesh,
+            corners,
+            p,
+            q,
+            connects,
+        }
+    }
+
+    fn expect_pieces(mesh: &LoopMesh, pieces: &[Vec<VertexKey>]) {
+        let faces = fragment_sets(mesh);
+        for piece in pieces {
+            let mut piece: Vec<usize> = piece.iter().map(|vert| vert.as_usize()).collect();
+            piece.sort_unstable();
+            assert!(faces.contains(&piece), "{piece:?} is not among {faces:?}");
+        }
+    }
+
+    /// §7.1's worked examples: the rim holds one run of cut verts, and at three cuts the
+    /// search for a second comes back to it.
+    #[test]
+    fn strip_runs_on_a_rim_a_neighbour_cut_short() {
+        let two = carved_triangle(0, 2, [0, 0]);
+        let ([v0, _, v2, _], &[p1, p2], &[q1, q2]) = (two.corners, &two.p[..], &two.q[..]) else {
+            panic!("two cuts an edge");
+        };
+        assert_eq!(two.connects, [[p1, v2], [p2, q2]]);
+        assert_eq!(counts(&two.mesh), (10, 17, 8));
+        expect_pieces(
+            &two.mesh,
+            &[vec![v0, p1, v2], vec![p1, p2, q2, v2], vec![p2, q1, q2]],
+        );
+
+        let three = carved_triangle(0, 3, [0, 0]);
+        let ([v0, _, v2, _], &[p1, p2, _], &[_, q2, q3]) =
+            (three.corners, &three.p[..], &three.q[..])
+        else {
+            panic!("three cuts an edge");
+        };
+        assert_eq!(three.connects, [[p1, q2]]);
+        assert_eq!(counts(&three.mesh), (13, 21, 9));
+        expect_pieces(&three.mesh, &[vec![p1, p2, q2], vec![v0, p1, q2, q3, v2]]);
+    }
+
+    /// The same rims read from another corner. At two cuts the rim is `q_1, q_2, v2, v0,
+    /// p_1, p_2` and its one run goes round the end; at three it is `v2, v0, p_1, p_2,
+    /// q_2, q_3` and the search does.
+    #[test]
+    fn strip_follows_a_run_round_the_end_of_the_rim() {
+        let two = carved_triangle(1, 2, [0, 0]);
+        assert_eq!(
+            two.connects,
+            [[two.p[0], two.corners[2]], [two.p[1], two.q[1]]]
+        );
+        assert_eq!(counts(&two.mesh), (10, 17, 8));
+
+        let three = carved_triangle(2, 3, [0, 0]);
+        assert_eq!(three.connects, [[three.p[0], three.q[1]]]);
+        assert_eq!(counts(&three.mesh), (13, 21, 9));
+    }
+
+    /// §7.1's exception. The rim is `v2, v0, p_1, p_2, q_1, q_2`, so pair 1 ends one
+    /// position past it. Pair 2 is laid if a longer strip face went first, even one that
+    /// got no connect.
+    #[test]
+    fn strip_leaves_out_a_pair_off_the_rim_after_a_longer_strip() {
+        for copies in [1, 2] {
+            let carved = carved_triangle(2, 2, [0, copies]);
+            let ([v0, _, v2, _], &[p1, p2], &[q1, q2]) =
+                (carved.corners, &carved.p[..], &carved.q[..])
+            else {
+                panic!("two cuts an edge");
+            };
+            assert_eq!(carved.connects, [[p2, q2]], "{copies} longer");
+            expect_pieces(&carved.mesh, &[vec![p2, q1, q2], vec![v0, p1, p2, q2, v2]]);
+        }
+    }
+
+    /// §7.1's undefined results: one position past the rim with no longer strip face
+    /// before, and two past it whatever went before.
+    #[test]
+    fn strip_lays_nothing_when_its_second_run_passes_the_end_of_the_rim() {
+        for (first, cuts, spares) in [
+            (2, 2, [0, 0]),
+            (2, 2, [1, 0]),
+            (1, 3, [0, 0]),
+            (1, 3, [0, 1]),
+        ] {
+            let carved = carved_triangle(first, cuts, spares);
+            let what = format!("first corner {first}, {cuts} cuts, spares {spares:?}");
+            assert!(carved.connects.is_empty(), "{what}");
+            if spares == [0, 0] {
+                let want = if cuts == 2 { (10, 15, 6) } else { (13, 20, 8) };
+                assert_eq!(counts(&carved.mesh), want, "{what}");
+            }
+        }
+    }
+
+    /// The triangle `(v2, v1, v0)`, last to have its turn, after two quads that leave it
+    /// a rim of four cut verts. With `after_hexagon`, a longer strip face goes before
+    /// them all. Two cuts and `INNERVERT`. Returns the triangle too.
+    fn triangle_of_cut_verts(after_hexagon: bool) -> (LoopMesh, SubdivideGeom, FaceKey) {
+        let mut mesh = LoopMesh::new();
+        let mut verts: Vec<VertexKey> = [
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        ]
+        .map(|position| mesh.create_vertex(position))
+        .to_vec();
+        let mut rings: Vec<&[usize]> = vec![&[2, 1, 0], &[2, 0, 1, 3], &[2, 4, 1, 0]];
+        let mut cut = vec![[0, 1], [2, 0]];
+        if after_hexagon {
+            verts.extend((0..6).map(|corner| {
+                let (sin, cos) = (corner as f32 * std::f32::consts::FRAC_PI_3).sin_cos();
+                mesh.create_vertex(Vec3::new(10.0 + cos, sin, 0.0))
+            }));
+            rings.push(&[5, 6, 7, 8, 9, 10]);
+            cut.extend([[5, 6], [8, 9]]);
+        }
+        for ring in rings {
+            let ring: Vec<VertexKey> = ring.iter().map(|&index| verts[index]).collect();
+            mesh.face_create_verts(&ring, FaceCreateFlags::NONE);
+        }
+        let triangle = mesh.face_keys()[0];
+        let sides: Vec<EdgeKey> = cut
+            .iter()
+            .map(|&[a, b]| mesh.query_edge_exists(verts[a], verts[b]).unwrap())
+            .collect();
+        let geom = ran(mesh.subdivide_edges(&sides, corner_params(QuadCornerType::InnerVert, 2)));
+        mesh.validate_topology();
+        (mesh, geom, triangle)
+    }
+
+    /// §7.1: no run starts on a rim of cut verts alone. After a longer strip face pair 1
+    /// is left out, and pair 2 joins positions 1 and 3, an inner vert of each quad.
+    #[test]
+    fn strip_runs_on_a_rim_of_cut_verts_after_a_longer_strip() {
+        let (mesh, geom, _) = triangle_of_cut_verts(true);
+        assert_eq!(counts(&mesh), (23, 33, 12));
+        // The hexagon was first, and got both of its connects.
+        assert_eq!(geom.inner_edges.len(), 3);
+        // Eight rim cuts, then two inner verts a quad.
+        let ends = [geom.verts[8], geom.verts[10]];
+        assert_eq!(mesh.edge_vert_keys(geom.inner_edges[2]), ends);
+    }
+
+    #[test]
+    fn strip_lays_nothing_on_a_rim_of_cut_verts_with_no_longer_strip_before() {
+        let (mesh, geom, triangle) = triangle_of_cut_verts(false);
+        assert_eq!(counts(&mesh), (13, 20, 8));
+        assert!(geom.inner_edges.is_empty());
+        let rim = mesh.face_vert_keys(triangle);
+        assert_eq!(rim.len(), 4);
+        assert!(rim.iter().all(|vert| geom.verts.contains(vert)));
+    }
+
+    /// The fill of `(v0, v1, v2, v3)` lays its first bar across the other quad and cuts it
+    /// at `a_1, a_2, a_3`. The rim is then `v0, v2, r_3, r_2, r_1, a_3, a_2, a_1, p_1`, and
+    /// the second run starts at `a_2` only because the fill's verts count as cut verts.
+    #[test]
+    fn strip_counts_the_verts_of_a_grid_fill_as_cut_verts() {
+        let mut mesh = LoopMesh::new();
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y]
+            .map(|position| mesh.create_vertex(position));
+        let [v0, v1, v2, v3] = corners;
+        mesh.face_create_verts(&[v0, v2, v3, v1], FaceCreateFlags::NONE);
+        mesh.face_create_verts(&corners, FaceCreateFlags::NONE);
+        let sides = [[v0, v1], [v1, v2], [v2, v3], [v3, v0]]
+            .map(|[a, b]| mesh.query_edge_exists(a, b).unwrap());
+
+        let geom = ran(mesh.subdivide_edges(&sides, SubdivideParams::default().cuts(3)));
+
+        mesh.validate_topology();
+        assert_eq!(counts(&mesh), (25, 38, 13));
+        let [p1, r2, r3, a1] = [[0.25, 0.0], [0.5, 1.0], [0.75, 1.0], [0.25, 0.25]]
+            .map(|[x, y]| find_vert_at(&mesh, Vec3::new(x, y, 0.0)));
+        // The third pair, `r_1` and `a_2`, is dropped: the bar's other side holds both.
+        let laid: Vec<[VertexKey; 2]> = geom.inner_edges[geom.inner_edges.len() - 2..]
+            .iter()
+            .map(|&edge| mesh.edge_vert_keys(edge))
+            .collect();
+        assert_eq!(laid, [[r3, p1], [r2, a1]]);
+    }
+
+    /// As `templates_never_panic_on_an_altered_rim`, with a strip face of five or six
+    /// corners beside the quad, alone or after a longer strip face. No corner type is
+    /// tried: a quad with two cuts has fewer corners than the strip face, so all its
+    /// connects stay on it.
+    #[test]
+    fn strips_never_panic_on_an_altered_rim() {
+        let neighbours: [&[usize]; 4] = [
+            &[1, 0, 4, 5, 2],
+            &[2, 5, 4, 0, 1],
+            &[1, 0, 4, 5, 6, 2],
+            &[2, 6, 5, 4, 0, 1],
+        ];
+        let mut runs = 0;
+        for neighbour in neighbours {
+            for (quad_first, start) in
+                (0..neighbour.len()).flat_map(|start| [(true, start), (false, start)])
+            {
+                let intact = quad_beside(neighbour, start, quad_first);
+                let edges = intact.edge_keys();
+                let strip_face = intact.face_keys()[usize::from(quad_first)];
+                let on_strip_face: u32 = (0..edges.len())
+                    .filter(|&index| intact.face_edge_keys(strip_face).contains(&edges[index]))
+                    .map(|index| 1 << index)
+                    .sum();
+                for cut_set in 1u32..1 << edges.len() {
+                    if (cut_set & on_strip_face).count_ones() != 2 {
+                        continue;
+                    }
+                    for cuts in 1..=3 {
+                        for longer in [0, 1] {
+                            let mut mesh = quad_beside(neighbour, start, quad_first);
+                            let mut sides = edges.clone();
+                            let mut bit = 0;
+                            sides.retain(|_| {
+                                bit += 1;
+                                cut_set & (1 << (bit - 1)) != 0
+                            });
+                            sides.extend(add_spare_strip(&mut mesh, longer));
+                            ran(mesh.subdivide_edges(&sides, SubdivideParams::default().cuts(cuts)));
+                            mesh.validate_topology();
+                            runs += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let cut_sets = 5 * 10 * 4 + 6 * 15 * 4;
+        assert_eq!(runs, 2 * 2 * cut_sets * 3 * 2);
     }
 
     /// §9.5.3.4's table: each connect's edge names the flanking run's vert first, and
