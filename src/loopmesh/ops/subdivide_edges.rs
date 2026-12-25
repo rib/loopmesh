@@ -4,7 +4,7 @@ use glam::Vec3;
 use smallvec::SmallVec;
 
 use super::fractal_noise;
-use crate::loopmesh::math::lerp_one_term;
+use crate::loopmesh::math::lerp_two_term;
 use crate::loopmesh::*;
 
 /// §4.3.1 — the flat-corner guard's collinearity tolerance: two cut edges
@@ -98,7 +98,7 @@ pub enum SmoothFalloff {
     /// Bypassed — the falloff base is held at `1.0`, a uniform full offset with
     /// no taper (the only curve that lands a centre cut exactly on `co_curved`).
     Linear,
-    /// `v·(2 − v)` — similar to `Sphere`, slightly fuller.
+    /// `v·(2 − v)` — similar to `Sphere`, slightly less full.
     InverseSquare,
 }
 
@@ -124,7 +124,7 @@ impl SmoothFalloff {
     /// monotonic, fixing `0 ↦ 0` and `1 ↦ 1`.
     fn curve(self, v: f32) -> f32 {
         match self {
-            SmoothFalloff::Smooth => v * v * (3.0 - 2.0 * v),
+            SmoothFalloff::Smooth => 3.0 * v * v - 2.0 * v * v * v,
             SmoothFalloff::Sphere => (2.0 * v - v * v).max(0.0).sqrt(),
             SmoothFalloff::Root => v.max(0.0).sqrt(),
             SmoothFalloff::Sharp => v * v,
@@ -148,8 +148,8 @@ impl SmoothFalloff {
 /// touched face is left as a flat-cornered n-gon (§1 pattern-gating note /
 /// §9.3). Multi-cut (`cuts >= 2`, §3.3 / §9.5) is supported: the lattice fills
 /// honour `use_grid_fill` / `use_single_edge` / `use_only_quads` the same way
-/// the single-cut patterns do. The deferred knobs (smooth/fractal/sphere) are
-/// not yet part of the surface and are at their no-op defaults.
+/// the single-cut patterns do. `smooth`, `fractal` and `use_sphere` move verts as
+/// §9.0 describes and change no topology.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SubdivideParams {
     /// Number of midpoint verts to insert per edge (§1 / §3.3). `1` is the
@@ -178,10 +178,10 @@ pub struct SubdivideParams {
     /// by multiplying in the §9.1.3 step-2 shell factor. No effect when
     /// `smooth == 0` or on a flat edge (parallel endpoint normals).
     pub use_smooth_even: bool,
-    /// Project each inserted vert radially onto the origin-centred sphere of
-    /// radius `smooth` (§9.4). The dome / to-sphere placement rule: every
-    /// inserted vert (rim midpoint or interior/lattice node) is snapped to
-    /// `normalize(co_chord) * smooth`; pre-existing corners are never moved.
+    /// Project each inserted vert, and both ends of every cut edge, radially onto
+    /// the origin-centred sphere of radius `smooth` (§9.4). The dome / to-sphere
+    /// placement rule: each is moved to `normalize(co_chord) * smooth`. A corner
+    /// on no cut edge stays where it is.
     /// Mutually exclusive with the §9.1 `smooth` off-chord offset — when set,
     /// the §9.1 machinery is skipped and `smooth` is overloaded as the sphere
     /// radius (§9.4.3). `smooth_falloff` / `use_smooth_even` become inert.
@@ -189,11 +189,11 @@ pub struct SubdivideParams {
     /// Random displacement magnitude (§9.2). The master gain on the per-vert
     /// fractal jitter: `0.0` (default) is the no-op core (every inserted vert
     /// stays exactly where §9.1 / §9.4 / the chord placed it). A non-zero value
-    /// roughens the subdivision — each inserted vert is pushed by a
-    /// deterministic turbulence-noise displacement scaled by `fractal` and the
-    /// cut edge's length (§9.2.3). Applied **last**, after the §9.4 sphere /
-    /// §9.1 smooth / chord branch (§9.2.6), so `use_sphere` + `fractal`
-    /// composes into a roughened dome.
+    /// roughens the subdivision — each inserted vert, and both ends of every cut
+    /// edge, is pushed by a deterministic turbulence-noise displacement scaled by
+    /// `fractal` and the length of the edge it is cut into (§9.2.3). Applied
+    /// **last**, after the §9.4 sphere / §9.1 smooth / chord branch (§9.2.6), so
+    /// `use_sphere` + `fractal` composes into a roughened dome.
     pub fractal: f32,
     /// Fraction of the fractal displacement constrained to the surface normal
     /// (§9.2.4), in `[0, 1]`. Scales **only** the two tangential displacement
@@ -321,14 +321,15 @@ impl SubdivideParams {
     }
 
     /// Toggle the dome / to-sphere projection (§9.4). Off by default. When on,
-    /// every inserted vert (rim midpoint and interior/lattice node) is snapped
-    /// radially onto the origin-centred sphere whose radius is the `smooth`
-    /// parameter: `co_sphere = normalize(co_chord) * smooth`. Pre-existing
-    /// corners are never moved (§9.4.2). This is **mutually exclusive** with the
-    /// §9.1 off-chord offset and wins — the §9.1 machinery is skipped and
-    /// `smooth_falloff` / `use_smooth_even` become inert (§9.4.3); `smooth` is
-    /// reused as the sphere radius. Feed a coarse cage whose corners already sit
-    /// on the sphere of radius `smooth` and every cut bulges outward onto it.
+    /// every inserted vert (rim midpoint and interior/lattice node) and both ends
+    /// of every cut edge are moved radially onto the origin-centred sphere whose
+    /// radius is the `smooth` parameter: `co_sphere = normalize(co_chord) * smooth`.
+    /// A corner on no cut edge stays where it is (§9.4.2). This is **mutually
+    /// exclusive** with the §9.1 off-chord offset and wins — the §9.1 machinery is
+    /// skipped and `smooth_falloff` / `use_smooth_even` become inert (§9.4.3);
+    /// `smooth` is reused as the sphere radius. Feed a coarse cage whose corners
+    /// already sit on the sphere of radius `smooth` and every cut bulges outward
+    /// onto it.
     #[must_use]
     pub fn use_sphere(mut self, enabled: bool) -> Self {
         self.use_sphere = enabled;
@@ -364,11 +365,6 @@ impl SubdivideParams {
     pub fn seed(mut self, seed: i32) -> Self {
         self.seed = seed;
         self
-    }
-
-    /// Whether `smooth`, `use_sphere` or `fractal` moves verts off the chord.
-    fn displaces_verts(&self) -> bool {
-        self.use_sphere || self.smooth != 0.0 || self.fractal != 0.0
     }
 }
 
@@ -727,10 +723,7 @@ impl LoopMesh {
             return self.subdivide_edges_multicut(edges, params);
         }
 
-        // §9.2.1 — the seed is consumed exactly once, up front, into a fixed
-        // per-operator offset shared by every inserted vert. `None` when fractal
-        // is off, leaving the core untouched.
-        let fractal_offset = self.fractal_offset(&params);
+        let mut placement = Placement::new(params, self.fractal_offset(&params));
 
         // §4.3.1 — the flat-corner guard reads the *input* edge directions, so it
         // must be decided before the cuts rewrite them. Its radial walk doubles as
@@ -752,43 +745,19 @@ impl LoopMesh {
         // recognise a ring an earlier pattern re-inflated (§7.0.3).
         let midpoint_layer = self.push_vert_op_flag_layer();
 
-        // §9.2.3 deferred write — the fractal jitter does not mutate `v.co` in
-        // place; it stages displaced positions (computed from each vert's
-        // pristine position) here, copied back only after every cut edge has been
-        // processed. This is what makes a shared corner a last-writer overwrite,
-        // not an accumulation (§9.2.3.3). Empty/unused when fractal is off.
-        let mut fractal_scratch: std::collections::HashMap<VertexKey, Vec3> =
-            std::collections::HashMap::new();
-
         // ---- Pass two: per-edge midpoint insertion (§3) ----
         // Each input edge is split once at t = 0.5. The edge_split wrapper does
         // the position lerp and the per-vert / per-edge / per-loop linear
         // interpolation (§7.2 along-edge blend) for us.
         for &edge in edges {
-            let [near, _far] = self.edge_vert_keys(edge);
-            // §9.1 — snapshot the endpoint positions and vertex normals *before*
-            // the split (the split rewrites the edge's far endpoint). `t = 0.5`
-            // is the §3.2 directional cut parameter, measured from `near`. The
-            // §9.1 offset is skipped under `use_sphere` (§9.4.3, sphere wins).
-            let placement = (!params.use_sphere && params.smooth != 0.0)
-                .then(|| self.smooth_placement(edge, near, 0.5, &params));
-            // §9.2.3 — snapshot the cut edge's fractal basis (endpoint positions,
-            // length, and stored endpoint normals) before the split
-            // rewrites the far endpoint.
-            let fractal_ctx = fractal_offset.map(|_| self.fractal_edge_context(edge, near));
+            let [near, far] = self.edge_vert_keys(edge);
+            let ends = placement
+                .moves_verts()
+                .then(|| self.reference_ends(near, far));
             let (m, e_new) = self.edge_split(edge, near, 0.5);
-            if let Some(co_final) = placement {
-                self.set_vertex_position(m, co_final);
-                self.vert_normal_update(m);
-            }
-            // §9.4.1 — radial snap onto the origin-centred sphere of radius
-            // `smooth`, taken from the inserted midpoint's chord position.
-            self.maybe_sphere_project(m, &params);
-            // §9.2.3 / §9.2.6 — fractal is the last placement step. It stages the
-            // displaced midpoint *and* the cut edge's two endpoints (§9.2.3.3)
-            // into the deferred scratch store rather than writing in place.
-            if let (Some(offset), Some(ctx)) = (fractal_offset, &fractal_ctx) {
-                self.stage_fractal(m, offset, ctx, &params, &mut fractal_scratch);
+            if let Some(ends) = &ends {
+                self.place_new_vert(m, 0.5, ends, &mut placement);
+                placement.stage_edge_ends(near, far, ends);
             }
             self.vert_op_flag_set(midpoint_layer, m, MIDPOINT);
             // §1 — the midpoint and the two edge-halves (`edge` survives as the
@@ -796,18 +765,21 @@ impl LoopMesh {
             geom.record_split(self, m, edge, e_new);
         }
 
-        // §9.2.3 — copy the staged displacements back into the mesh now that
-        // every cut edge has been processed (the deferred write).
-        for (v, co) in &fractal_scratch {
-            self.set_vertex_position(*v, *co);
-        }
+        self.apply_placement(&mut placement);
 
         // ---- Pass three: apply the recorded patterns (§4.4) ----
         // Last-recorded-first. One face's connect can carve another (§7.0.1), so
         // the order is observable in the output mesh, not just in slot ordering.
         for record in records.iter().rev() {
-            self.resplit_face(record, midpoint_layer, guard_layer, &params, &mut geom);
+            self.resplit_face(
+                record,
+                midpoint_layer,
+                guard_layer,
+                &mut placement,
+                &mut geom,
+            );
         }
+        self.apply_placement(&mut placement);
 
         self.pop_face_op_flag_layer(guard_layer);
         self.pop_vert_op_flag_layer(midpoint_layer);
@@ -815,48 +787,36 @@ impl LoopMesh {
         SubdivideResult::Ran(geom.geom)
     }
 
-    /// Read the §9.1 smooth-placement context for the cut edge `e = {near, far}`
-    /// — the two endpoint positions and stored vertex normals, as the caller
-    /// left them (§9.1.1). `near` is the edge's first endpoint `v_a`, so the
-    /// directional cut parameter `t` (§3.2 / §3.3) is measured from it.
-    fn smooth_endpoint_context(&self, edge: EdgeKey, near: VertexKey) -> SmoothEndpointContext {
-        let far = self
-            .edges
-            .get(edge)
-            .other_vertex(near)
-            .expect("near_vertex must belong to edge");
-        SmoothEndpointContext {
-            co_a: self.vertex_position(near),
-            co_b: self.vertex_position(far),
-            no_a: self.vertex_normal(near),
-            no_b: self.vertex_normal(far),
+    /// §9.0 — the ends `a` and `b` of the edge a vert is displaced from, with the
+    /// normals stored on them (§9.1.1).
+    fn reference_ends(&self, a: VertexKey, b: VertexKey) -> ReferenceEnds {
+        ReferenceEnds {
+            co_a: self.vertex_position(a),
+            co_b: self.vertex_position(b),
+            no_a: self.vertex_normal(a),
+            no_b: self.vertex_normal(b),
         }
     }
 
-    /// The §9.1 off-chord position for a single midpoint cut at parameter `t`
-    /// on edge `e = {near, far}`. Convenience wrapper over
-    /// [`Self::smooth_endpoint_context`] + [`SmoothEndpointContext::placement`].
-    fn smooth_placement(
-        &self,
-        edge: EdgeKey,
-        near: VertexKey,
+    /// §9.0 — place `vert`, just cut into the edge between `ends` at `t` and still
+    /// on its chord. The position is staged; the normal is stored at once, for a
+    /// bar of a later fill to read at its end.
+    fn place_new_vert(
+        &mut self,
+        vert: VertexKey,
         t: f32,
-        params: &SubdivideParams,
-    ) -> Vec3 {
-        self.smooth_endpoint_context(edge, near)
-            .placement(t, params)
+        ends: &ReferenceEnds,
+        placement: &mut Placement,
+    ) {
+        placement.stage(vert, self.vertex_position(vert), t, ends);
+        let normal = normalize(lerp_two_term(ends.no_a, ends.no_b, t));
+        self.set_vertex_normal(vert, normal);
     }
 
-    /// §9.4.1 — when `use_sphere` is set, snap the inserted vert `v` radially
-    /// onto the origin-centred sphere of radius `smooth`, reading the direction
-    /// from `v`'s *current* (chord / centroid / lattice) position. A no-op when
-    /// the flag is clear, so the chord and §9.1-smooth paths are untouched. Only
-    /// the verts the operator *creates* are ever passed here; pre-existing
-    /// corners are never projected (§9.4.2).
-    fn maybe_sphere_project(&mut self, v: VertexKey, params: &SubdivideParams) {
-        if params.use_sphere {
-            let co_sphere = sphere_project(self.vertex_position(v), params.smooth);
-            self.set_vertex_position(v, co_sphere);
+    /// §9.0 — write the staged positions to the mesh together.
+    fn apply_placement(&mut self, placement: &mut Placement) {
+        for (vert, position) in placement.staged.drain(..) {
+            self.set_vertex_position(vert, position);
         }
     }
 
@@ -875,56 +835,6 @@ impl LoopMesh {
             rng.next_float() * 200.0,
             rng.next_float() * 200.0,
         ))
-    }
-
-    /// §9.2.3 — snapshot the cut edge's fractal basis before the split: the
-    /// endpoint positions, the edge length (the displacement scales with it),
-    /// and the stored endpoint vertex normals, as the caller left them (§9.1.1).
-    /// `near` is the edge's first endpoint `v_a`.
-    fn fractal_edge_context(&self, edge: EdgeKey, near: VertexKey) -> FractalEdgeContext {
-        let far = self
-            .edges
-            .get(edge)
-            .other_vertex(near)
-            .expect("near_vertex must belong to edge");
-        let co_a = self.vertex_position(near);
-        let co_b = self.vertex_position(far);
-        FractalEdgeContext {
-            edge_len: (co_a - co_b).length(),
-            no_a: self.vertex_normal(near),
-            no_b: self.vertex_normal(far),
-            va: near,
-            co_a,
-            vb: far,
-            co_b,
-        }
-    }
-
-    /// §9.2.3 / §9.2.3.3 — compute the fractal displacement for every vert of one
-    /// cut edge (the inserted midpoint `m` plus the two pre-existing endpoints)
-    /// and stage the results into the deferred scratch store. Each vert's noise
-    /// sample reads its **pristine** position — for `m` the freshly-placed
-    /// (chord / smooth / sphere) position, for an endpoint its captured input
-    /// position — so a corner shared by several cut edges is recomputed from its
-    /// unchanged input and **overwritten** by each incident edge (last-writer
-    /// wins, §9.2.3.3); the scratch is copied back to the mesh only after every
-    /// cut edge is processed.
-    fn stage_fractal(
-        &self,
-        m: VertexKey,
-        offset: Vec3,
-        ctx: &FractalEdgeContext,
-        params: &SubdivideParams,
-        scratch: &mut std::collections::HashMap<VertexKey, Vec3>,
-    ) {
-        // The inserted midpoint reads its own freshly-placed position; the two
-        // endpoints read their pristine input positions captured in `ctx`.
-        scratch.insert(
-            m,
-            fractal_displace(self.vertex_position(m), offset, ctx, params),
-        );
-        scratch.insert(ctx.va, fractal_displace(ctx.co_a, offset, ctx, params));
-        scratch.insert(ctx.vb, fractal_displace(ctx.co_b, offset, ctx, params));
     }
 
     /// §4.3.1 — the flat-corner guard. Decide, for every face a cut edge
@@ -1160,10 +1070,11 @@ impl LoopMesh {
         record: &FaceRecord,
         layer: crate::op_flags::VertOpFlagLayer,
         guard_layer: crate::op_flags::FaceOpFlagLayer,
-        params: &SubdivideParams,
+        placement: &mut Placement,
         geom: &mut GeomRecorder,
     ) {
         let face = record.face;
+        let params = placement.params;
 
         // §7.0.3 — abandonment, first half. An earlier-applied template's connect
         // may have selected this face as its carrier and carved it down; the ring
@@ -1235,7 +1146,7 @@ impl LoopMesh {
             }
             (3, 3) => {
                 if params.use_grid_fill {
-                    self.tri_lattice_fill(&ring, 1, layer, params, geom);
+                    self.tri_lattice_fill(&ring, 1, layer, placement, geom);
                 }
             }
             (4, 1) => {
@@ -1251,7 +1162,7 @@ impl LoopMesh {
             }
             (4, 4) => {
                 if params.use_grid_fill {
-                    self.quad_grid_fill(&ring, 1, layer, params, geom);
+                    self.quad_grid_fill(&ring, 1, layer, placement, geom);
                 }
             }
             // §5.2 adjacent case, non-default strategy — the only two-cut row a
@@ -1266,7 +1177,7 @@ impl LoopMesh {
             {
                 match params.quad_corner_type {
                     QuadCornerType::InnerVert => {
-                        self.quad_two_adjacent_inner_vert(&ring, layer, params, geom)
+                        self.quad_two_adjacent_inner_vert(&ring, layer, placement, geom)
                     }
                     QuadCornerType::Path => self.quad_two_adjacent_path(&ring),
                     QuadCornerType::Fan => self.quad_two_adjacent_fan(&ring),
@@ -1667,7 +1578,7 @@ impl LoopMesh {
         &mut self,
         ring: &[(VertexKey, bool)],
         layer: crate::op_flags::VertOpFlagLayer,
-        params: &SubdivideParams,
+        placement: &mut Placement,
         geom: &mut GeomRecorder,
     ) {
         let [m01, _v1, m12, _v2, v3, _v0] = Self::adjacent_two_cut_corners(ring);
@@ -1700,9 +1611,12 @@ impl LoopMesh {
         // (the carrier search is not confined to this quad). Tagging `c` is what
         // lets that face see the re-inflation for what it is.
         self.vert_op_flag_set(layer, c, PASS_THREE_VERT);
-        // §9.4.2 — the operator-created inner vert is snapped onto the sphere
-        // under `use_sphere`, outward from its chord (corner-cut midpoint).
-        self.maybe_sphere_project(c, params);
+        // §9.0 — displaced from the rim verts the corner cut joins, which the end
+        // of pass two has already moved.
+        if placement.moves_verts() {
+            let ends = self.reference_ends(m01, m12);
+            self.place_new_vert(c, 0.5, &ends, placement);
+        }
         geom.record_inner_vert(c);
 
         // 3. Spoke c -> v3, splitting the pentagon into the two filling quads.
@@ -1830,9 +1744,7 @@ impl LoopMesh {
     ) -> SubdivideResult {
         let cuts = params.cuts;
 
-        // §9.2.1 — the seed is consumed exactly once, shared by every inserted
-        // vert. `None` when fractal is off.
-        let fractal_offset = self.fractal_offset(&params);
+        let mut placement = Placement::new(params, self.fractal_offset(&params));
 
         // §9.5.3.5 — the flat-corner guard is `cuts`-independent: it reads the
         // *input* edge directions, so it is taken exactly as at `cuts = 1`,
@@ -1846,45 +1758,24 @@ impl LoopMesh {
 
         let midpoint_layer = self.push_vert_op_flag_layer();
 
-        // §9.2.3 deferred write — staged fractal displacements, copied back only
-        // after every cut edge is processed (§9.2.3.3 last-writer overwrite).
-        let mut fractal_scratch: std::collections::HashMap<VertexKey, Vec3> =
-            std::collections::HashMap::new();
-
         // Pass two: per-edge N-evenly-spaced split (§3.3). Each input edge is
         // split into N+1 segments by inserting N midpoints at t = i/(N+1). A
         // shared interior edge is cut once, so both incident faces see the same
         // midpoint run — crack-free (§9.5.4).
         for &edge in edges {
             let [near, far] = self.edge_vert_keys(edge);
-            // §9.1 — capture the smooth endpoint context before the split. Each
-            // of the N midpoints lands at the directional cut parameter
-            // t = i/(N+1) (§3.3), measured from `near`.
-            // §9.4.3 — the §9.1 offset is skipped under `use_sphere` (sphere wins).
-            let smooth_ctx = (!params.use_sphere && params.smooth != 0.0)
-                .then(|| self.smooth_endpoint_context(edge, near));
-            // §9.2.3 — snapshot the fractal basis before the split (it reads the
-            // same pre-split endpoint positions / normals).
-            let fractal_ctx = fractal_offset.map(|_| self.fractal_edge_context(edge, near));
+            let ends = placement
+                .moves_verts()
+                .then(|| self.reference_ends(near, far));
             let mids = self.edge_split_n(edge, near, cuts);
-            if let Some(ctx) = &smooth_ctx {
-                let denom = cuts as f32 + 1.0;
-                for (i, &m) in mids.iter().enumerate() {
-                    let t = (i as f32 + 1.0) / denom;
-                    let co_final = ctx.placement(t, &params);
-                    self.set_vertex_position(m, co_final);
-                    self.vert_normal_update(m);
+            if let Some(ends) = &ends {
+                for (index, &m) in mids.iter().enumerate() {
+                    let t = (index + 1) as f32 / (cuts + 1) as f32;
+                    self.place_new_vert(m, t, ends, &mut placement);
                 }
+                placement.stage_edge_ends(near, far, ends);
             }
             for &m in &mids {
-                // §9.4.1 — radial snap each rim midpoint from its chord position.
-                self.maybe_sphere_project(m, &params);
-                // §9.2.3 / §9.2.6 — fractal is the last placement step. Stages
-                // each rim midpoint and the cut edge's two endpoints (§9.2.3.3)
-                // into the deferred scratch store.
-                if let (Some(offset), Some(ctx)) = (fractal_offset, &fractal_ctx) {
-                    self.stage_fractal(m, offset, ctx, &params, &mut fractal_scratch);
-                }
                 self.vert_op_flag_set(midpoint_layer, m, MIDPOINT);
                 // §1 — every rim midpoint is both a split vert and an inner vert.
                 geom.record_split_vert(m);
@@ -1903,11 +1794,7 @@ impl LoopMesh {
             }
         }
 
-        // §9.2.3 — copy the staged displacements back now that every cut edge
-        // has been processed (the deferred write).
-        for (v, co) in &fractal_scratch {
-            self.set_vertex_position(*v, *co);
-        }
+        self.apply_placement(&mut placement);
 
         // ---- Pass three: apply the recorded §9.5 patterns, last-recorded-first
         // (§4.4 / §7.0.3(a)). ----
@@ -1916,11 +1803,11 @@ impl LoopMesh {
                 record,
                 midpoint_layer,
                 guard_layer,
-                cuts,
-                &params,
+                &mut placement,
                 &mut geom,
             );
         }
+        self.apply_placement(&mut placement);
 
         self.pop_vert_op_flag_layer(midpoint_layer);
         self.pop_face_op_flag_layer(guard_layer);
@@ -2016,11 +1903,12 @@ impl LoopMesh {
         record: &FaceRecord,
         layer: crate::op_flags::VertOpFlagLayer,
         guard_layer: crate::op_flags::FaceOpFlagLayer,
-        cuts: u32,
-        params: &SubdivideParams,
+        placement: &mut Placement,
         geom: &mut GeomRecorder,
     ) {
         let face = record.face;
+        let params = placement.params;
+        let cuts = params.cuts;
 
         // §7.0.3 / §7.1 — abandonment, on the same three clauses as the single-cut
         // path, and settled in full *before* anything reads the ring's shape. A
@@ -2108,13 +1996,13 @@ impl LoopMesh {
             }
             (4, 4) => {
                 if params.use_grid_fill {
-                    self.quad_grid_fill(&rim, cuts as usize, layer, params, geom);
+                    self.quad_grid_fill(&rim, cuts as usize, layer, placement, geom);
                 }
                 return;
             }
             (3, 3) => {
                 if params.use_grid_fill {
-                    self.tri_lattice_fill(&rim, cuts as usize, layer, params, geom);
+                    self.tri_lattice_fill(&rim, cuts as usize, layer, placement, geom);
                 }
                 return;
             }
@@ -2170,14 +2058,20 @@ impl LoopMesh {
         &mut self,
         nodes: &mut [Option<VertexKey>],
         layer: crate::op_flags::VertOpFlagLayer,
+        placement: &mut Placement,
         geom: &mut GeomRecorder,
     ) -> bool {
-        let [Some(first), interior @ .., last] = nodes else {
+        let [Some(first), interior @ .., Some(last)] = nodes else {
             return false;
         };
-        let Some(bar) = self.connect_fill_nodes(Some(*first), *last, geom) else {
+        let Some(bar) = self.connect_fill_nodes(Some(*first), Some(*last), geom) else {
             return false;
         };
+        // §9.0 — the ends are rim verts the end of pass two has already moved, and
+        // staging keeps each node on the chord until the next cut has read it.
+        let ends = placement
+            .moves_verts()
+            .then(|| self.reference_ends(*first, *last));
         let mut near = *first;
         let cuts = interior.len();
         for (done, slot) in interior.iter_mut().enumerate() {
@@ -2188,17 +2082,14 @@ impl LoopMesh {
             self.vert_op_flag_set(layer, node, PASS_THREE_VERT);
             geom.record_inner_vert(node);
             geom.record_inner_edge(self, piece);
+            if let Some(ends) = &ends {
+                let t = (done + 1) as f32 / (cuts + 1) as f32;
+                self.place_new_vert(node, t, ends, placement);
+            }
             *slot = Some(node);
             near = node;
         }
         true
-    }
-
-    /// Put a fill's interior node at `corner_blend`, the blend of the face's
-    /// corners, and onto the sphere under `use_sphere` (§9.4.4).
-    fn place_fill_node(&mut self, node: VertexKey, corner_blend: Vec3, params: &SubdivideParams) {
-        self.set_vertex_position(node, corner_blend);
-        self.maybe_sphere_project(node, params);
     }
 
     /// §5.4 / §9.5.1 — fully-cut quad, the `(N+1)x(N+1)` grid, whose `N = 1` case
@@ -2213,7 +2104,7 @@ impl LoopMesh {
         rim: &[(VertexKey, bool)],
         cuts: usize,
         layer: crate::op_flags::VertOpFlagLayer,
-        params: &SubdivideParams,
+        placement: &mut Placement,
         geom: &mut GeomRecorder,
     ) {
         let Some(root) = rim.iter().position(|(_, is_cut)| !*is_cut) else {
@@ -2237,26 +2128,7 @@ impl LoopMesh {
         for column in 1..=cuts {
             let start = column * stride;
             // A refused bar only costs the cross edges that name its nodes.
-            self.lay_fill_bar(&mut nodes[start..start + stride], layer, geom);
-        }
-
-        if params.displaces_verts() {
-            let corners = [0, span * stride, span * stride + span, span]
-                .map(|corner| nodes[corner].map_or(Vec3::ZERO, |v| self.vertex_position(v)));
-            for column in 1..=cuts {
-                for row in 1..=cuts {
-                    let Some(node) = nodes[column * stride + row] else {
-                        continue;
-                    };
-                    let u = column as f32 / span as f32;
-                    let v = row as f32 / span as f32;
-                    let corner_blend = corners[0] * ((1.0 - u) * (1.0 - v))
-                        + corners[1] * (u * (1.0 - v))
-                        + corners[2] * (u * v)
-                        + corners[3] * ((1.0 - u) * v);
-                    self.place_fill_node(node, corner_blend, params);
-                }
-            }
+            self.lay_fill_bar(&mut nodes[start..start + stride], layer, placement, geom);
         }
 
         for column in 1..=span {
@@ -2275,7 +2147,7 @@ impl LoopMesh {
         rim: &[(VertexKey, bool)],
         cuts: usize,
         layer: crate::op_flags::VertOpFlagLayer,
-        params: &SubdivideParams,
+        placement: &mut Placement,
         geom: &mut GeomRecorder,
     ) {
         let Some(root) = rim.iter().position(|(_, is_cut)| !*is_cut) else {
@@ -2298,25 +2170,8 @@ impl LoopMesh {
         // A refused bar ends the fill, unlike on the quad.
         let all_laid = (1..=cuts).all(|row| {
             let start = row_start(row);
-            self.lay_fill_bar(&mut nodes[start..=start + row], layer, geom)
+            self.lay_fill_bar(&mut nodes[start..=start + row], layer, placement, geom)
         });
-
-        if params.displaces_verts() {
-            let corners = [row_start(span), row_start(span) + span, 0]
-                .map(|corner| nodes[corner].map_or(Vec3::ZERO, |v| self.vertex_position(v)));
-            for row in 2..=cuts {
-                for step in 1..row {
-                    let Some(node) = nodes[row_start(row) + step] else {
-                        continue;
-                    };
-                    let w2 = (span - row) as f32 / span as f32;
-                    let w1 = step as f32 / span as f32;
-                    let w0 = 1.0 - w1 - w2;
-                    let corner_blend = corners[0] * w0 + corners[1] * w1 + corners[2] * w2;
-                    self.place_fill_node(node, corner_blend, params);
-                }
-            }
-        }
 
         if !all_laid {
             return;
@@ -2465,30 +2320,79 @@ impl LoopMesh {
     }
 }
 
-/// The §9.1 smooth-placement inputs for one cut edge: the endpoint positions
-/// and stored vertex normals. Pure geometry — independent of the mesh, so
-/// the offset can be evaluated after the edge is split without re-reading the
-/// rewritten edge.
+/// §9.0 — a vector of this squared length or less has no direction.
+const NO_DIRECTION: f32 = 1.0e-35;
+
+/// §9.0 — the ends of the edge a vert is displaced from: an input edge for a rim
+/// vert or a corner, a bar for an interior one. Read when the edge is cut.
 #[derive(Clone, Copy, Debug)]
-struct SmoothEndpointContext {
+struct ReferenceEnds {
     co_a: Vec3,
     co_b: Vec3,
     no_a: Vec3,
     no_b: Vec3,
 }
 
-/// A near-zero edge direction guard. Below this the edge is degenerate and the
-/// offset collapses to the chord.
-const SMOOTH_DIR_EPS: f32 = 1.0e-9;
+/// §9.0 — the placement routine that `smooth`, `fractal` and `use_sphere` share,
+/// and the store its results wait in. Later cuts have to read the unmoved
+/// positions, so the driver writes the store to the mesh only at the end of pass
+/// two and of pass three.
+struct Placement {
+    params: SubdivideParams,
+    fractal_offset: Option<Vec3>,
+    /// In staging order, so the last write to a corner on several cut edges wins
+    /// (§9.2.3.3).
+    staged: Vec<(VertexKey, Vec3)>,
+}
 
-impl SmoothEndpointContext {
-    /// The final §9.1 placement at cut parameter `t`: lerp from the chord
-    /// position `co_flat` toward the curved target `co_curved` (§9.1.2) by the
-    /// assembled `factor` (§9.1.3). At `smooth == 0`, or where the endpoint
-    /// normals are parallel and perpendicular to the edge, this returns exactly
-    /// `co_flat` — the §3 chord midpoint.
-    fn placement(&self, t: f32, params: &SubdivideParams) -> Vec3 {
-        let co_flat = lerp_one_term(self.co_a, self.co_b, t);
+impl Placement {
+    fn new(params: SubdivideParams, fractal_offset: Option<Vec3>) -> Self {
+        Self {
+            params,
+            fractal_offset,
+            staged: Vec::new(),
+        }
+    }
+
+    /// When false, new verts also skip §9.0's blended normal. Only an operator that
+    /// nests this one and reads their normals before its own refresh could tell;
+    /// none does.
+    fn moves_verts(&self) -> bool {
+        self.params.use_sphere || self.params.smooth != 0.0 || self.fractal_offset.is_some()
+    }
+
+    /// Stage the position of a vert whose chord position is `chord`. `fractal`
+    /// samples there whichever branch gave the base position (§9.2.6).
+    fn stage(&mut self, vert: VertexKey, chord: Vec3, t: f32, ends: &ReferenceEnds) {
+        let mut position = if self.params.use_sphere {
+            sphere_project(chord, self.params.smooth)
+        } else if self.params.smooth != 0.0 {
+            ends.smooth_position(t, &self.params)
+        } else {
+            chord
+        };
+        if let Some(offset) = self.fractal_offset {
+            position = fractal_displace(position, chord, offset, ends, &self.params);
+        }
+        self.staged.push((vert, position));
+    }
+
+    /// Stage both ends of an input edge, after the verts cut into it.
+    fn stage_edge_ends(&mut self, a: VertexKey, b: VertexKey, ends: &ReferenceEnds) {
+        self.stage(a, ends.co_a, 0.0, ends);
+        self.stage(b, ends.co_b, 1.0, ends);
+    }
+}
+
+impl ReferenceEnds {
+    /// The §9.1 position at cut parameter `t`: from the chord position `co_flat`
+    /// toward the curved target `co_curved` (§9.1.2) by the assembled `factor`
+    /// (§9.1.3).
+    ///
+    /// Here and in the functions below the order of operations is the guide's:
+    /// `fractal` magnifies a last-bit difference (§9.2.5).
+    fn smooth_position(&self, t: f32, params: &SubdivideParams) -> Vec3 {
+        let co_flat = lerp_two_term(self.co_a, self.co_b, t);
         let co_curved = self.curved_target(t);
 
         // §9.1.3 — factor = falloff_base · [shell_factor] · smooth.
@@ -2498,7 +2402,10 @@ impl SmoothEndpointContext {
         }
         factor *= params.smooth;
 
-        lerp_one_term(co_flat, co_curved, factor)
+        if factor == 1.0 {
+            return co_curved;
+        }
+        lerp_two_term(co_flat, co_curved, factor)
     }
 
     /// §9.1.2 — the curved target: the dual-blended circular arc. Two one-sided
@@ -2508,19 +2415,16 @@ impl SmoothEndpointContext {
     /// coincides with its own reflection (a chord-perpendicular normal — flat),
     /// so a uniformly flat edge returns `co_flat` and `smooth` is a no-op there.
     fn curved_target(&self, t: f32) -> Vec3 {
-        let chord = self.co_a - self.co_b;
-        if chord.length_squared() < SMOOTH_DIR_EPS {
-            return lerp_one_term(self.co_a, self.co_b, t);
-        }
         // §9.1.2 — the single sign convention `chord_dir = normalize(co_a - co_b)`
-        // flows through every reflection and every arc.
-        let chord_dir = chord.normalize();
+        // flows through every reflection and every arc. Coincident ends give a
+        // zero direction, whose reflection changes nothing: both arcs are straight.
+        let chord_dir = normalize(self.co_a - self.co_b);
 
         // Start-keyed arc: driven entirely by `no_a`; its own reflection across
         // the chord supplies the far-end normal.
         let reflected_a = reflect(self.no_a, chord_dir);
         let toward_start = if normal_coincides_with_reflection(self.no_a, reflected_a) {
-            lerp_one_term(self.co_a, self.co_b, t)
+            lerp_two_term(self.co_a, self.co_b, t)
         } else {
             arc_point(self.co_a, self.no_a, self.co_b, reflected_a, chord_dir, t)
         };
@@ -2528,61 +2432,40 @@ impl SmoothEndpointContext {
         // End-keyed arc: driven entirely by `no_b`.
         let reflected_b = reflect(self.no_b, chord_dir);
         let toward_end = if normal_coincides_with_reflection(self.no_b, reflected_b) {
-            lerp_one_term(self.co_a, self.co_b, t)
+            lerp_two_term(self.co_a, self.co_b, t)
         } else {
             arc_point(self.co_a, reflected_b, self.co_b, self.no_b, chord_dir, t)
         };
 
-        lerp_one_term(toward_start, toward_end, t)
+        lerp_two_term(toward_start, toward_end, t)
     }
 }
 
-/// §9.4.1 — the dome / to-sphere radial snap: keep an inserted vert's direction
-/// from the origin and reset its distance to `radius`, i.e.
-/// `co_sphere = normalize(co_chord) * radius`, origin-centred. A pure radial
-/// function of the chord position and the radius — no normal, no tangent, no arc
-/// (§9.4.5). A vert whose chord position is at the origin has no defined radial
-/// direction (§9.4.1 degeneracy); `normalize_or_zero` leaves it at the origin in
-/// that case, which the documented usage avoids by keeping the origin off every
-/// cut chord and lattice node.
+/// §9.4.1 — keep a chord position's direction from the origin and set its distance
+/// to `radius`. A position at the origin has no direction and stays there.
 fn sphere_project(co_chord: Vec3, radius: f32) -> Vec3 {
-    co_chord.normalize_or_zero() * radius
+    if co_chord.length_squared() <= NO_DIRECTION {
+        return Vec3::ZERO;
+    }
+    co_chord * (radius / co_chord.length())
 }
 
-/// The §9.2.3 fractal basis for one cut edge `{v_a, v_b}`: the edge length (the
-/// displacement scales with it), the two endpoint vertex normals (the
-/// displacement frame is built from their plain, *un-renormalised* average), and
-/// the two pre-existing endpoint verts (which are jittered alongside the
-/// inserted midpoint, §9.2.3.3). Captured before the split since the split
-/// rewrites the far endpoint.
-#[derive(Clone, Copy, Debug)]
-struct FractalEdgeContext {
-    edge_len: f32,
-    no_a: Vec3,
-    no_b: Vec3,
-    /// The cut edge's first endpoint `v_a` and its pristine input position.
-    va: VertexKey,
-    co_a: Vec3,
-    /// The cut edge's second endpoint `v_b` and its pristine input position.
-    vb: VertexKey,
-    co_b: Vec3,
-}
-
-/// §9.2.3 — the per-vert fractal displacement. `co` is the vert's current
-/// (chord / smooth / sphere) position; `offset` is the §9.2.1 per-operator
-/// constant. Returns the displaced position. A pure function — no mesh access.
+/// §9.2.3 — add the fractal displacement of a vert to its `base` position. The
+/// noise is sampled at its `chord` position; `offset` is the §9.2.1 per-operator
+/// constant. A pure function — no mesh access.
 fn fractal_displace(
-    co: Vec3,
+    base: Vec3,
+    chord: Vec3,
     offset: Vec3,
-    ctx: &FractalEdgeContext,
+    ends: &ReferenceEnds,
     params: &SubdivideParams,
 ) -> Vec3 {
-    // 1. Magnitude scales with the cut edge's length (§9.2.3 step 1).
-    let fac = params.fractal * ctx.edge_len;
+    // 1. Magnitude scales with the distance between the ends (§9.2.3 step 1).
+    let fac = params.fractal * (ends.co_a - ends.co_b).length();
 
     // 2. Sample point: shift by the per-operator offset, scale by the fixed
     //    frequency constant 10.0 (§9.2.3 step 2).
-    let sample = (co + offset) * 10.0;
+    let sample = (chord + offset) * 10.0;
 
     // 3. Three decorrelated turbulence components, each recentred to ±0.5 and
     //    scaled by `fac`. The three coordinate orderings are load-bearing
@@ -2595,11 +2478,11 @@ fn fractal_displace(
     // 4. Apply along the frame derived from the plain (un-renormalised) average
     //    endpoint normal plus the §9.2.3.4 closed-form tangents (§9.2.3 step 4).
     //    `along_normal` attenuates *only* the two tangential components (§9.2.4).
-    let normal = 0.5 * (ctx.no_a + ctx.no_b);
+    let normal = 0.5 * (ends.no_a + ends.no_b);
     let (base1, base2) = tangent_frame(normal);
     let tangential = 1.0 - params.along_normal;
 
-    co + normal * tvec.x + base1 * (tvec.y * tangential) + base2 * (tvec.z * tangential)
+    base + normal * tvec.x + base1 * (tvec.y * tangential) + base2 * (tvec.z * tangential)
 }
 
 /// §9.2.3.4 — the closed-form tangent frame of the (un-renormalised) averaged
@@ -2621,12 +2504,8 @@ fn tangent_frame(normal: Vec3) -> (Vec3, Vec3) {
         let inv_xy_len = 1.0 / xy_proj_sq.sqrt();
         // Unit in-plane perpendicular to the xy-projection (`z = 0`).
         let base1 = Vec3::new(ny * inv_xy_len, -nx * inv_xy_len, 0.0);
-        // The substituted closed form of `normal × base1`; length is |normal|.
-        let base2 = Vec3::new(
-            nx * nz * inv_xy_len,
-            ny * nz * inv_xy_len,
-            -xy_proj_sq.sqrt(),
-        );
+        // `normal × base1`, computed from the finished `base1`; length is |normal|.
+        let base2 = Vec3::new(-nz * base1.y, nz * base1.x, nx * base1.y - ny * base1.x);
         (base1, base2)
     } else {
         // Projection vanishes: `normal` points (nearly) along ±z.
@@ -2637,10 +2516,10 @@ fn tangent_frame(normal: Vec3) -> (Vec3, Vec3) {
 }
 
 /// Reflect `n` across the plane whose normal is `dir` (a unit chord direction):
-/// `n − 2·(n·dir)·dir`. Used by §9.1.2 to build each one-sided arc's far-end
+/// `n − dir·(2·(n·dir))`. Used by §9.1.2 to build each one-sided arc's far-end
 /// normal.
 fn reflect(n: Vec3, dir: Vec3) -> Vec3 {
-    n - 2.0 * n.dot(dir) * dir
+    n - dir * (2.0 * n.dot(dir))
 }
 
 /// §9.1.2 degeneracy guard: a (unit) normal coincides with its reflection when
@@ -2653,12 +2532,9 @@ fn normal_coincides_with_reflection(normal: Vec3, reflected: Vec3) -> bool {
 }
 
 /// §9.1.2 — a point on the single circular arc at parameter `t`. The arc passes
-/// through `start` and `end` and meets the surface tangentially at each end
-/// (its radius there is perpendicular to that end's respected normal). The
-/// radius *direction* is swept by great-arc (slerp) interpolation; the radius
-/// *length* is the straight linear blend `lerp(radius_at_start, radius_at_end,
-/// t)`. Degeneracies (normals parallel to the chord, no finite centre, or
-/// diametrically opposite radii) fall back to the straight chord lerp.
+/// through `start` and `end` and meets the surface tangentially at each end: its
+/// radius there runs along that end's respected normal. Where no arc exists the
+/// point is on the straight chord.
 fn arc_point(
     start: Vec3,
     normal_at_start: Vec3,
@@ -2671,127 +2547,99 @@ fn arc_point(
     // here is one endpoint's normal with that same normal's reflection (per the
     // dual-blend caller), so it is exactly the chord-perpendicular part of that
     // one endpoint's normal.
-    let average_normal = (normal_at_start + normal_at_end).normalize_or_zero();
+    let average_normal = normalize(normal_at_start + normal_at_end);
     let arc_plane_normal = average_normal.cross(chord_dir);
-    if arc_plane_normal.length_squared() < SMOOTH_DIR_EPS {
-        return lerp_one_term(start, end, t);
+    if arc_plane_normal.length() == 0.0 {
+        return lerp_two_term(start, end, t);
     }
-    let arc_plane_normal = arc_plane_normal.normalize();
+    let arc_plane_normal = normalize(arc_plane_normal);
 
-    // Centre = the point equidistant from the endpoints whose radius to each end
-    // is perpendicular to that end's normal, confined to the arc plane. Three
-    // planes intersect to fix it:
-    //   - radius at `start` ⊥ normal_at_start  (in-plane part of that normal)
-    //   - radius at `end`   ⊥ normal_at_end    (in-plane part of that normal)
-    //   - centre lies in the arc plane itself.
-    let in_plane_start = project_out(arc_plane_normal.cross(normal_at_start), arc_plane_normal);
-    let in_plane_end = project_out(arc_plane_normal.cross(normal_at_end), arc_plane_normal);
-    let arc_center = match intersect_three_planes(
-        (start, in_plane_start),
-        (end, in_plane_end),
-        (start, arc_plane_normal),
-    ) {
-        Some(c) => c,
-        None => return lerp_one_term(start, end, t),
+    let Some(arc_center) = intersect_three_planes(
+        (start, arc_plane_normal.cross(normal_at_start)),
+        (end, arc_plane_normal.cross(normal_at_end)),
+        (end, arc_plane_normal),
+    ) else {
+        return lerp_two_term(start, end, t);
     };
 
     let radius_vec_start = start - arc_center;
     let radius_vec_end = end - arc_center;
-    let radius_at_start = radius_vec_start.length();
-    let radius_at_end = radius_vec_end.length();
-    if radius_at_start < SMOOTH_DIR_EPS || radius_at_end < SMOOTH_DIR_EPS {
-        return lerp_one_term(start, end, t);
-    }
-    let unit_radius_start = radius_vec_start / radius_at_start;
-    let unit_radius_end = radius_vec_end / radius_at_end;
-
-    // Sweep DIRECTION by great-arc interpolation; blend RADIUS LINEARLY.
-    match slerp_unit(unit_radius_start, unit_radius_end, t) {
-        Some(swept_direction) => {
-            let radius = radius_at_start + (radius_at_end - radius_at_start) * t;
-            arc_center + swept_direction * radius
+    match sweep_direction(normalize(radius_vec_start), normalize(radius_vec_end), t) {
+        Some(direction) => {
+            let radius = (1.0 - t) * radius_vec_start.length() + t * radius_vec_end.length();
+            arc_center + direction * radius
         }
-        // Diametrically opposite radii: no unique sweep, go straight.
-        None => lerp_one_term(start, end, t),
+        None => lerp_two_term(start, end, t),
     }
 }
 
-/// Remove the `axis`-aligned component of `v` (project `v` onto the plane whose
-/// normal is the unit-ish `axis`).
-fn project_out(v: Vec3, axis: Vec3) -> Vec3 {
-    let axis2 = axis.length_squared();
-    if axis2 < SMOOTH_DIR_EPS {
-        return v;
-    }
-    v - axis * (v.dot(axis) / axis2)
-}
-
-/// Intersect three planes, each given as `(point_on_plane, plane_normal)`.
-/// Returns the unique intersection point, or `None` when the normals are
-/// near-coplanar (degenerate system).
+/// Intersect three planes, each given as `(point_on_plane, plane_normal)`, or
+/// `None` when they have no single common point. The determinant is tested for
+/// exactly zero, without a tolerance (§9.1.2).
 fn intersect_three_planes(
-    plane_a: (Vec3, Vec3),
-    plane_b: (Vec3, Vec3),
-    plane_c: (Vec3, Vec3),
+    (point_p, p): (Vec3, Vec3),
+    (point_q, q): (Vec3, Vec3),
+    (point_r, r): (Vec3, Vec3),
 ) -> Option<Vec3> {
-    let (pa, na) = plane_a;
-    let (pb, nb) = plane_b;
-    let (pc, nc) = plane_c;
-    // Plane i: n_i · x = n_i · p_i. Solve [n_a; n_b; n_c] x = d by Cramer.
-    let da = na.dot(pa);
-    let db = nb.dot(pb);
-    let dc = nc.dot(pc);
-    let denom = na.dot(nb.cross(nc));
-    if denom.abs() < SMOOTH_DIR_EPS {
+    let offset_p = -p.dot(point_p);
+    let offset_q = -q.dot(point_q);
+    let offset_r = -r.dot(point_r);
+    let determinant = p.x * (q.y * r.z - q.z * r.y) - q.x * (p.y * r.z - p.z * r.y)
+        + r.x * (p.y * q.z - p.z * q.y);
+    if determinant == 0.0 {
         return None;
     }
-    let numerator = da * nb.cross(nc) + db * nc.cross(na) + dc * na.cross(nb);
-    Some(numerator / denom)
+    let numerator = r.cross(q) * offset_p + p.cross(r) * offset_q + q.cross(p) * offset_r;
+    Some(numerator * (1.0 / determinant))
 }
 
-/// Great-arc (spherical linear) interpolation between two unit vectors. Returns
-/// `None` when the two are diametrically opposite (no unique shortest arc).
-fn slerp_unit(from: Vec3, to: Vec3, t: f32) -> Option<Vec3> {
-    let cosine = from.dot(to).clamp(-1.0, 1.0);
-    if cosine < -1.0 + 1.0e-6 {
+/// §9.1.2 — the direction at `t` on the sweep between two unit radius vectors, not
+/// renormalised. A small arc takes the linear weights, which lay it straight.
+/// `None` when the two are diametrically opposite.
+fn sweep_direction(from: Vec3, to: Vec3, t: f32) -> Option<Vec3> {
+    let cosine = from.dot(to);
+    if cosine < -1.0 + f32::EPSILON {
         return None;
     }
-    if cosine > 1.0 - 1.0e-6 {
-        // Nearly identical: plain lerp avoids the small-angle division blow-up.
-        return Some(lerp_one_term(from, to, t).normalize_or_zero());
-    }
-    let angle = cosine.acos();
-    let sin_angle = angle.sin();
-    let w_from = ((1.0 - t) * angle).sin() / sin_angle;
-    let w_to = (t * angle).sin() / sin_angle;
-    Some((from * w_from + to * w_to).normalize_or_zero())
+    let (w_from, w_to) = if cosine.abs() < 1.0 - 1.0e-4 {
+        let angle = cosine.acos();
+        let sin_angle = angle.sin();
+        (
+            ((1.0 - t) * angle).sin() / sin_angle,
+            (t * angle).sin() / sin_angle,
+        )
+    } else {
+        (1.0 - t, t)
+    };
+    Some(from * w_from + to * w_to)
 }
 
 /// §9.1.3 step 2 shell factor: `1 / cos(half-angle between na and nb)`. `1.0`
 /// for parallel normals (a flat edge — `use_smooth_even` is a no-op there),
 /// growing as the normals diverge so the bulge keeps a consistent *height*.
 fn shell_factor(na: Vec3, nb: Vec3) -> f32 {
-    let a = na.normalize_or_zero();
-    let b = nb.normalize_or_zero();
-    if a.length_squared() < 0.5 || b.length_squared() < 0.5 {
-        return 1.0;
-    }
-    // The averaged endpoint normal foreshortens by cos(half-angle); the shell
-    // factor is its reciprocal. half = normalize((a + b)/2); cos = a·half.
-    let half = (a + b).normalize_or_zero();
-    let cosine = a.dot(half);
-    if cosine.abs() < 1.0e-6 {
+    let cosine = na.dot(normalize(na + nb)).abs();
+    if cosine < 1.0e-8 {
         1.0
     } else {
-        1.0 / cosine.abs()
+        1.0 / cosine
     }
+}
+
+/// `v` times the reciprocal of its length, or zero for a vector too short to have
+/// a direction (§9.0).
+fn normalize(v: Vec3) -> Vec3 {
+    if v.length_squared() <= NO_DIRECTION {
+        return Vec3::ZERO;
+    }
+    v * (1.0 / v.length())
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use glam::Vec3;
+    use glam::{DVec3, Vec3};
 
     use super::*;
     use crate::loopmesh::test_support::create_face_from_verts;
@@ -5243,7 +5091,7 @@ mod tests {
     fn use_sphere_projects_single_midpoint() {
         // §9.4.1 — cut one cage edge with use_sphere and smooth = √3. The §3
         // chord midpoint (1,1,0) (radius √2) is snapped radially out to radius
-        // √3 (no normals, no arc), while the four corners stay put.
+        // √3 (no normals, no arc). The corners are on the sphere and stay put.
         let mut mesh = LoopMesh::new();
         let face = sphere_cage_quad(&mut mesh);
         let fv = mesh.face_vert_keys(face);
@@ -5284,14 +5132,14 @@ mod tests {
             "projected along the chord radial"
         );
 
-        // §9.4.2 — pre-existing corners are never moved. The corner at (1,1,1)
-        // is still exactly there (the rule never touches originals).
+        // §9.4.2 — the cut edge's end at (1,1,1) is projected too, and being on
+        // the sphere already it lands on itself.
         let corner = find_vert_at(&mesh, Vec3::new(1.0, 1.0, 1.0));
         assert!(
             mesh.vertex_position(corner)
                 .distance(Vec3::new(1.0, 1.0, 1.0))
                 < 1e-9,
-            "original corner unmoved"
+            "corner on the sphere unmoved"
         );
     }
 
@@ -5353,7 +5201,7 @@ mod tests {
     fn use_sphere_all_four_edges_dome() {
         // §9.4.4 + §5.4 — cut all four cage edges with use_sphere and smooth =
         // √3. All four rim midpoints (chord radius √2) and the §5.4 inner vert
-        // (chord = face centroid (1,0,0), radius 1) snap onto the sphere of
+        // (chord between two projected midpoints) snap onto the sphere of
         // radius √3. Topology is the unchanged §5.4 plus-split (2x2 grid).
         let mut mesh = LoopMesh::new();
         let face = sphere_cage_quad(&mut mesh);
@@ -5388,16 +5236,16 @@ mod tests {
             );
         }
 
-        // The inner vert (geom's last) is the centroid (1,0,0) snapped to
-        // (√3,0,0): its direction is +x and its radius is √3.
+        // The inner vert (geom's last) starts on the +x axis, between two
+        // projected midpoints, and is snapped along it to (√3,0,0).
         let inner = *geom.verts.last().unwrap();
         let inner_pos = mesh.vertex_position(inner);
         assert!(
             inner_pos.distance(Vec3::new(SPHERE_R, 0.0, 0.0)) < 1e-5,
-            "inner vert snapped outward from the centroid along +x, got {inner_pos:?}"
+            "inner vert snapped outward along +x, got {inner_pos:?}"
         );
 
-        // The four corners are untouched (still at radius √3 where they began).
+        // The four corners project onto themselves (§9.4.2).
         let corner = find_vert_at(&mesh, Vec3::new(1.0, 1.0, 1.0));
         assert!(
             mesh.vertex_position(corner)
@@ -5822,18 +5670,19 @@ mod tests {
                 rng.next_float() * 200.0,
             )
         };
-        let ctx = FractalEdgeContext {
-            edge_len: 2.0,
+        let ends = ReferenceEnds {
+            co_a: Vec3::new(0.0, 0.0, 0.0),
+            co_b: Vec3::new(2.0, 0.0, 0.0),
             no_a: Vec3::Z,
             no_b: Vec3::Z,
-            // The endpoint fields are inert for this `fractal_displace` self-check
-            // (it reads only edge_len / no_a / no_b); placeholder keys/positions.
-            va: VertexKey(0),
-            co_a: Vec3::new(0.0, 0.0, 0.0),
-            vb: VertexKey(1),
-            co_b: Vec3::new(2.0, 0.0, 0.0),
         };
-        let expected = fractal_displace(Vec3::new(1.0, 0.0, 0.0), offset, &ctx, &params);
+        let expected = fractal_displace(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            offset,
+            &ends,
+            &params,
+        );
         assert!(
             pos.distance(expected) < 1e-6,
             "midpoint matches the §9.2 arithmetic exactly: got {pos:?}, want {expected:?}"
@@ -5928,11 +5777,11 @@ mod tests {
             "sphere + fractal is topology-invariant"
         );
 
-        // Self-check: the placement is exactly the §9.2 displacement applied to
-        // the sphere point (the base position fractal reads, §9.2.3 step 2 /
-        // §9.2.6). The cut edge's basis (length, stored endpoint normals)
-        // is read from a clean reference mesh *before* the re-split moves things,
-        // matching what the operator captures pre-split.
+        // Self-check: the placement is exactly the §9.2 displacement, sampled at
+        // the chord midpoint (1,1,0) and added to the sphere point (§9.2.6).
+        // The cut edge's basis (length, stored endpoint normals) is read from a
+        // clean reference mesh *before* the re-split moves things, matching what
+        // the operator captures pre-split.
         let offset = {
             let mut rng = fractal_noise::SeededRng::new_hashed(1);
             Vec3::new(
@@ -5945,18 +5794,19 @@ mod tests {
         let ref_face = sphere_cage_quad(&mut reference);
         let ref_fv = reference.face_vert_keys(ref_face);
         reference.mesh_normals_update();
-        let ctx = FractalEdgeContext {
-            edge_len: (reference.vertex_position(ref_fv[0]) - reference.vertex_position(ref_fv[1]))
-                .length(),
+        let ends = ReferenceEnds {
+            co_a: reference.vertex_position(ref_fv[0]),
+            co_b: reference.vertex_position(ref_fv[1]),
             no_a: reference.vertex_normal(ref_fv[0]),
             no_b: reference.vertex_normal(ref_fv[1]),
-            // Inert for this midpoint self-check (only edge_len / normals read).
-            va: ref_fv[0],
-            co_a: reference.vertex_position(ref_fv[0]),
-            vb: ref_fv[1],
-            co_b: reference.vertex_position(ref_fv[1]),
         };
-        let expected = fractal_displace(sphere_point, offset, &ctx, &params);
+        let expected = fractal_displace(
+            sphere_point,
+            Vec3::new(1.0, 1.0, 0.0),
+            offset,
+            &ends,
+            &params,
+        );
         assert!(
             pos.distance(expected) < 1e-5,
             "sphere+fractal matches §9.2 arithmetic: got {pos:?}, want {expected:?}"
@@ -6013,17 +5863,26 @@ mod tests {
                 rng.next_float() * 200.0,
             )
         };
-        let ctx = FractalEdgeContext {
-            edge_len: 2.0,
+        let ends = ReferenceEnds {
+            co_a: Vec3::new(0.0, 0.0, 0.0),
+            co_b: Vec3::new(2.0, 0.0, 0.0),
             no_a: Vec3::Z,
             no_b: Vec3::Z,
-            va: v0,
-            co_a: Vec3::new(0.0, 0.0, 0.0),
-            vb: v1,
-            co_b: Vec3::new(2.0, 0.0, 0.0),
         };
-        let want_v0 = fractal_displace(Vec3::new(0.0, 0.0, 0.0), offset, &ctx, &params);
-        let want_v1 = fractal_displace(Vec3::new(2.0, 0.0, 0.0), offset, &ctx, &params);
+        let want_v0 = fractal_displace(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            offset,
+            &ends,
+            &params,
+        );
+        let want_v1 = fractal_displace(
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            offset,
+            &ends,
+            &params,
+        );
         assert!(
             mesh.vertex_position(v0).distance(want_v0) < 1e-6,
             "v0 matches the §9.2.3.3 endpoint arithmetic"
@@ -6088,16 +5947,19 @@ mod tests {
         };
         // Both incident edges have length 2, +z normal: the frame is identical,
         // so the single-application result is the same regardless of writer.
-        let ctx = FractalEdgeContext {
-            edge_len: 2.0,
+        let ends = ReferenceEnds {
+            co_a: Vec3::new(2.0, 0.0, 0.0),
+            co_b: Vec3::new(2.0, 2.0, 0.0),
             no_a: Vec3::Z,
             no_b: Vec3::Z,
-            va: v1,
-            co_a: Vec3::new(2.0, 0.0, 0.0),
-            vb: v2,
-            co_b: Vec3::new(2.0, 2.0, 0.0),
         };
-        let single = fractal_displace(Vec3::new(2.0, 0.0, 0.0), offset, &ctx, &params);
+        let single = fractal_displace(
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            offset,
+            &ends,
+            &params,
+        );
         assert!(
             mesh.vertex_position(v1).distance(single) < 1e-6,
             "shared corner v1 is a single (last-writer) application, not accumulated: \
@@ -7990,8 +7852,9 @@ mod tests {
                     })
                     .map(|index| all[index]);
                 last.map_or(position, |edge| {
-                    let context = mesh.fractal_edge_context(edge, mesh.edge_vert_keys(edge)[0]);
-                    fractal_displace(position, offset, &context, &params)
+                    let [near, far] = mesh.edge_vert_keys(edge);
+                    let ends = mesh.reference_ends(near, far);
+                    fractal_displace(position, position, offset, &ends, &params)
                 })
             });
             let edges: Vec<EdgeKey> = order.iter().map(|&index| all[index]).collect();
@@ -8174,5 +8037,425 @@ mod tests {
             (18, 7, 4),
             "15 rim verts and 3 nodes, 4 bar pieces and 3 cross edges, 4 new cells"
         );
+    }
+
+    // ---- §9.0: which verts `smooth`, `fractal` and `use_sphere` move ----
+
+    /// A reference end of §9.0. The `guide_*` functions evaluate §9 in `f64`,
+    /// with the arc in closed form, so that expected positions do not come from
+    /// the code under test. They share only the §9.2 noise with it.
+    #[derive(Clone, Copy)]
+    struct GuideEnd {
+        co: DVec3,
+        no: DVec3,
+    }
+
+    /// §9.1.2: the arc keyed to one end's normal is the circle through both ends
+    /// that meets that normal at a right angle. With `lean` the sine of the
+    /// normal's lean away from the other end, its half angle is `asin(lean)` and
+    /// its radius the half chord over `lean`.
+    fn guide_arc(ends: [GuideEnd; 2], keyed: usize, t: f64) -> DVec3 {
+        let [start, end] = ends.map(|end| end.co);
+        let along = (end - start).normalize();
+        let normal = ends[keyed].no;
+        let lean = normal.dot(if keyed == 0 { -along } else { along });
+        let half_angle = lean.clamp(-1.0, 1.0).asin();
+        if (2.0 * half_angle).cos() >= 1.0 - 1.0e-4 {
+            return start.lerp(end, t);
+        }
+        let up = (normal - along * normal.dot(along)).normalize();
+        let radius = 0.5 * start.distance(end) / lean;
+        let angle = (2.0 * t - 1.0) * half_angle;
+        start.lerp(end, 0.5)
+            + along * (radius * angle.sin())
+            + up * (radius * (angle.cos() - half_angle.cos()))
+    }
+
+    /// §9.0's `placed_position`.
+    fn guide_position(
+        chord: DVec3,
+        t: f64,
+        ends: [GuideEnd; 2],
+        params: &SubdivideParams,
+        offset: Option<Vec3>,
+    ) -> DVec3 {
+        let average = (ends[0].no + ends[1].no) * 0.5;
+        let smooth = f64::from(params.smooth);
+        let mut position = chord;
+        if params.use_sphere {
+            position = chord.normalize() * smooth;
+        } else if smooth != 0.0 {
+            let curved = guide_arc(ends, 0, t).lerp(guide_arc(ends, 1, t), t);
+            let tent = 1.0 - 2.0 * (0.5 - t).abs();
+            let mut factor = match params.smooth_falloff {
+                SmoothFalloff::Linear => 1.0,
+                SmoothFalloff::Smooth => 1.0 + 3.0 * tent * tent - 2.0 * tent * tent * tent,
+                SmoothFalloff::Sphere => 1.0 + (2.0 * tent - tent * tent).max(0.0).sqrt(),
+                SmoothFalloff::Root => 1.0 + tent.max(0.0).sqrt(),
+                SmoothFalloff::Sharp => 1.0 + tent * tent,
+                SmoothFalloff::InverseSquare => 1.0 + tent * (2.0 - tent),
+            };
+            if params.use_smooth_even {
+                factor /= average.length();
+            }
+            position = ends[0].co.lerp(ends[1].co, t).lerp(curved, factor * smooth);
+        }
+        if let Some(offset) = offset {
+            let sample = (chord.as_vec3() + offset) * 10.0;
+            let scale = f64::from(params.fractal) * ends[0].co.distance(ends[1].co);
+            let noise = |x, y, z| scale * (f64::from(fractal_noise::turbulence(x, y, z)) - 0.5);
+            let across = DVec3::new(average.y, -average.x, 0.0);
+            let (base1, base2) = if across.length_squared() > f64::from(f32::EPSILON) {
+                (across.normalize(), average.cross(across.normalize()))
+            } else {
+                (DVec3::X * average.z.signum(), DVec3::Y)
+            };
+            let tangential = 1.0 - f64::from(params.along_normal);
+            position += average * noise(sample.x, sample.y, sample.z)
+                + base1 * noise(sample.y, sample.x, sample.z) * tangential
+                + base2 * noise(sample.y, sample.z, sample.x) * tangential;
+        }
+        position
+    }
+
+    /// The `cuts` verts cut into the edge between `ends`, placed, each with the
+    /// blended normal §9.0 stores on it.
+    fn guide_run(
+        ends: [GuideEnd; 2],
+        cuts: usize,
+        params: &SubdivideParams,
+        offset: Option<Vec3>,
+    ) -> Vec<GuideEnd> {
+        (1..=cuts)
+            .map(|index| {
+                let t = index as f64 / (cuts + 1) as f64;
+                let chord = ends[0].co.lerp(ends[1].co, t);
+                GuideEnd {
+                    co: guide_position(chord, t, ends, params, offset),
+                    no: ends[0].no.lerp(ends[1].no, t).normalize_or_zero(),
+                }
+            })
+            .collect()
+    }
+
+    fn guide_end(mesh: &LoopMesh, vert: VertexKey) -> GuideEnd {
+        GuideEnd {
+            co: mesh.vertex_position(vert).as_dvec3(),
+            no: mesh.vertex_normal(vert).as_dvec3(),
+        }
+    }
+
+    /// Positions after every side of the face at `corners` is cut and the face is
+    /// filled: the corners, then the new verts in creation order. Side `k` is
+    /// stored from corner `k`, and the sides are in mesh order.
+    fn guide_fill(
+        mesh: &LoopMesh,
+        corners: &[VertexKey],
+        params: &SubdivideParams,
+    ) -> (Vec<DVec3>, Vec<DVec3>) {
+        let cuts = params.cuts as usize;
+        let offset = mesh.fractal_offset(params);
+        let ends: Vec<GuideEnd> = corners.iter().map(|&v| guide_end(mesh, v)).collect();
+        let mut moved: Vec<DVec3> = ends.iter().map(|end| end.co).collect();
+        let mut sides = Vec::new();
+        for side in 0..ends.len() {
+            let next = (side + 1) % ends.len();
+            let pair = [ends[side], ends[next]];
+            sides.push(guide_run(pair, cuts, params, offset));
+            moved[side] = guide_position(pair[0].co, 0.0, pair, params, offset);
+            moved[next] = guide_position(pair[1].co, 1.0, pair, params, offset);
+        }
+        let mut created: Vec<DVec3> = sides.iter().flatten().map(|end| end.co).collect();
+        for bar in 1..=cuts {
+            let (pair, bar_cuts) = match ends.len() {
+                3 => ([sides[2][bar - 1], sides[1][cuts - bar]], bar - 1),
+                _ => ([sides[0][bar - 1], sides[2][cuts - bar]], cuts),
+            };
+            created.extend(
+                guide_run(pair, bar_cuts, params, offset)
+                    .iter()
+                    .map(|e| e.co),
+            );
+        }
+        (moved, created)
+    }
+
+    /// A unit quad or a right triangle, off the origin, with a triangle folded up
+    /// along its second side. Returns the face's corners and its sides, stored in
+    /// loop order.
+    fn folded_fill_face(corner_count: usize) -> (LoopMesh, Vec<VertexKey>, Vec<EdgeKey>) {
+        let mut mesh = LoopMesh::new();
+        let base = Vec3::new(0.3, 0.2, 0.5);
+        let corners: Vec<VertexKey> = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y]
+            .into_iter()
+            .filter(|corner| corner_count == 4 || corner.x + corner.y < 2.0)
+            .map(|corner| mesh.create_vertex(base + corner))
+            .collect();
+        let sides: Vec<EdgeKey> = (0..corner_count)
+            .map(|side| {
+                let ends = [corners[side], corners[(side + 1) % corner_count]];
+                mesh.create_edge(ends, EdgeCreateFlags::NONE)
+            })
+            .collect();
+        mesh.face_create(&corners, &sides, FaceCreateFlags::NONE);
+        let apex = mesh.create_vertex(base + Vec3::new(1.3, 0.9, 0.8));
+        let flap = [corners[2], corners[1], apex];
+        mesh.face_create_verts(&flap, FaceCreateFlags::NO_DUPLICATE);
+        mesh.mesh_normals_update();
+        (mesh, corners, sides)
+    }
+
+    fn assert_positions(mesh: &LoopMesh, verts: &[VertexKey], want: &[DVec3], what: &str) {
+        assert_eq!(verts.len(), want.len(), "{what}");
+        for (index, (&vert, want)) in verts.iter().zip(want).enumerate() {
+            let got = mesh.vertex_position(vert);
+            assert!(
+                got.as_dvec3().distance(*want) < 1.0e-4,
+                "{what}, vert {index}: got {got:?}, want {want:?}"
+            );
+        }
+    }
+
+    /// Fill a folded face under `params` and compare every vert with §9.0.
+    fn assert_fill_is_displaced(corner_count: usize, params: SubdivideParams) {
+        let (mut mesh, corners, mut sides) = folded_fill_face(corner_count);
+        let what = format!("{corner_count} corners, {params:?}");
+        let (moved, created) = guide_fill(&mesh, &corners, &params);
+        let apex = mesh.vert_keys()[corner_count];
+        let apex_position = mesh.vertex_position(apex);
+        sides.reverse();
+
+        ran(mesh.subdivide_edges(&sides, params));
+
+        let new_verts = &mesh.vert_keys()[corner_count + 1..];
+        assert_positions(&mesh, &corners, &moved, &format!("corners, {what}"));
+        assert_positions(&mesh, new_verts, &created, &format!("new verts, {what}"));
+        assert_eq!(mesh.vertex_position(apex), apex_position, "{what}");
+    }
+
+    const FILLS: [(usize, u32); 5] = [(4, 1), (4, 2), (4, 3), (3, 2), (3, 3)];
+
+    #[test]
+    fn smooth_displaces_a_fill_from_the_displaced_rim() {
+        for (corner_count, cuts) in FILLS {
+            for falloff in [
+                SmoothFalloff::Smooth,
+                SmoothFalloff::Sphere,
+                SmoothFalloff::Root,
+                SmoothFalloff::Sharp,
+                SmoothFalloff::Linear,
+                SmoothFalloff::InverseSquare,
+            ] {
+                let smooth = SubdivideParams::default()
+                    .cuts(cuts)
+                    .smooth(0.8)
+                    .smooth_falloff(falloff);
+                assert_fill_is_displaced(corner_count, smooth);
+                assert_fill_is_displaced(corner_count, smooth.use_smooth_even(true));
+            }
+        }
+    }
+
+    #[test]
+    fn fractal_displaces_a_fill_from_the_displaced_rim() {
+        for (corner_count, cuts) in FILLS {
+            let fractal = SubdivideParams::default().cuts(cuts).fractal(0.4).seed(5);
+            assert_fill_is_displaced(corner_count, fractal);
+            assert_fill_is_displaced(corner_count, fractal.along_normal(0.7));
+        }
+    }
+
+    #[test]
+    fn use_sphere_projects_a_fill_from_the_projected_rim() {
+        for (corner_count, cuts) in FILLS {
+            let sphere = SubdivideParams::default().cuts(cuts).use_sphere(true);
+            assert_fill_is_displaced(corner_count, sphere.smooth(1.5));
+        }
+    }
+
+    #[test]
+    fn fractal_roughens_a_smoothed_or_projected_fill() {
+        for (corner_count, cuts) in FILLS {
+            let both = SubdivideParams::default()
+                .cuts(cuts)
+                .smooth(0.8)
+                .fractal(0.4)
+                .seed(5);
+            assert_fill_is_displaced(corner_count, both);
+            assert_fill_is_displaced(corner_count, both.smooth(1.5).use_sphere(true));
+        }
+    }
+
+    /// §9.0's worked example: on a unit quad folded by 60° along one side, the
+    /// centre lands 0.134 below the quad's plane, where a blend of the corners
+    /// would stay in it.
+    #[test]
+    fn smooth_centre_of_a_folded_quad_leaves_its_plane() {
+        let (mut mesh, [v0, v1, v2, v3, ..], _) = folded_two_quads(FRAC_PI_3);
+        let sides = [[v0, v1], [v1, v2], [v2, v3], [v3, v0]]
+            .map(|[a, b]| mesh.query_edge_exists(a, b).unwrap());
+        ran(mesh.subdivide_edges(&sides, SubdivideParams::default().smooth(1.0)));
+        let centre = mesh.vertex_position(*mesh.vert_keys().last().unwrap());
+        assert!((centre.z + 0.134).abs() < 5.0e-4, "{centre:?}");
+    }
+
+    /// §9.0: INNERVERT's vert is displaced from the two rim verts its corner cut
+    /// joins.
+    #[test]
+    fn inner_vert_is_displaced_from_the_ends_of_its_corner_cut() {
+        let base = SubdivideParams::default().quad_corner_type(QuadCornerType::InnerVert);
+        for params in [
+            base.smooth(0.8),
+            base.fractal(0.4).seed(5),
+            base.smooth(1.5).use_sphere(true),
+            base.smooth(0.8).fractal(0.4).seed(5),
+        ] {
+            let (mut mesh, corners, sides) = folded_fill_face(4);
+            let offset = mesh.fractal_offset(&params);
+            let ends: Vec<GuideEnd> = corners.iter().map(|&v| guide_end(&mesh, v)).collect();
+            let rim =
+                [0, 1].map(|side| guide_run([ends[side], ends[side + 1]], 1, &params, offset)[0]);
+            let inner = guide_run(rim, 1, &params, offset)[0];
+
+            ran(mesh.subdivide_edges(&sides[..2], params));
+
+            assert_positions(
+                &mesh,
+                &mesh.vert_keys()[5..],
+                &[rim[0].co, rim[1].co, inner.co],
+                &format!("{params:?}"),
+            );
+        }
+    }
+
+    /// §9.4.2: the ends of a cut edge are projected, a corner on no cut edge is
+    /// not.
+    #[test]
+    fn use_sphere_projects_the_ends_of_cut_edges_only() {
+        for cuts in [1, 2] {
+            let mut mesh = LoopMesh::new();
+            let positions = [
+                Vec3::new(1.3, 1.2, 1.0),
+                Vec3::new(1.2, -0.9, 0.8),
+                Vec3::new(1.4, -1.0, -1.1),
+                Vec3::new(1.1, 0.7, -1.2),
+            ];
+            let face = create_face_from_verts(&mut mesh, &positions);
+            let verts = mesh.face_vert_keys(face);
+            let first = mesh.edge_keys()[0];
+            let params = SubdivideParams::default().smooth(1.5).use_sphere(true);
+
+            ran(mesh.subdivide_edges(&[first], params.cuts(cuts)));
+
+            let at = |index: usize| mesh.vertex_position(verts[index]);
+            let want = Vec3::new(0.960, 0.886, 0.738);
+            assert!(at(0).distance(want) < 1.0e-3, "{cuts} cuts: {:?}", at(0));
+            assert!((at(1).length() - 1.5).abs() < 1.0e-6, "{cuts} cuts");
+            assert_eq!([at(2), at(3)], [positions[2], positions[3]], "{cuts} cuts");
+            // The chords run between the input ends, not the projected ones.
+            for (index, &vert) in mesh.vert_keys()[4..].iter().enumerate() {
+                let t = (index + 1) as f32 / (cuts + 1) as f32;
+                let chord = positions[0].lerp(positions[1], t);
+                let got = mesh.vertex_position(vert);
+                assert!(got.distance(chord.normalize() * 1.5) < 1.0e-6, "{got:?}");
+            }
+        }
+    }
+
+    /// §9.2.6: the displacement of a rim vert is the same whichever branch placed
+    /// it, because the noise is sampled at the chord position.
+    #[test]
+    fn fractal_displacement_does_not_depend_on_the_base_position() {
+        let plain = SubdivideParams::default();
+        for base in [plain.smooth(0.8), plain.smooth(1.5).use_sphere(true)] {
+            let placed = |params: SubdivideParams| {
+                let (mut mesh, corners, sides) = folded_fill_face(4);
+                ran(mesh.subdivide_edges(&sides[..1], params));
+                let mut verts = vec![corners[0], corners[1]];
+                verts.extend_from_slice(&mesh.vert_keys()[5..]);
+                verts
+                    .into_iter()
+                    .map(|vert| mesh.vertex_position(vert))
+                    .collect::<Vec<Vec3>>()
+            };
+            let rough = |params: SubdivideParams| {
+                let (without, with) = (placed(params), placed(params.fractal(0.4).seed(5)));
+                without
+                    .into_iter()
+                    .zip(with)
+                    .map(|(without, with)| with - without)
+                    .collect::<Vec<Vec3>>()
+            };
+            for (got, want) in rough(base.cuts(2)).iter().zip(rough(plain.cuts(2))) {
+                assert!(want.length() > 1.0e-3);
+                assert!(got.distance(want) < 1.0e-5, "{got:?}, want {want:?}");
+            }
+        }
+    }
+
+    /// §9.0: a new vert's normal is the blend of its ends', read here before the
+    /// enclosing operator's refresh replaces it.
+    #[test]
+    fn placed_verts_store_the_blend_of_their_ends_normals() {
+        for cuts in [1usize, 2] {
+            let (mut mesh, corners, sides) = folded_fill_face(4);
+            let params = SubdivideParams::default().cuts(cuts as u32).smooth(0.8);
+            let ends: Vec<GuideEnd> = corners.iter().map(|&v| guide_end(&mesh, v)).collect();
+            let runs: Vec<Vec<GuideEnd>> = (0..4)
+                .map(|side| guide_run([ends[side], ends[(side + 1) % 4]], cuts, &params, None))
+                .collect();
+            let mut want: Vec<DVec3> = runs.iter().flatten().map(|end| end.no).collect();
+            for bar in 0..cuts {
+                let pair = [runs[0][bar], runs[2][cuts - 1 - bar]];
+                want.extend(
+                    guide_run(pair, cuts, &params, None)
+                        .iter()
+                        .map(|end| end.no),
+                );
+            }
+
+            let got = mesh.run_operator_refreshing_normals(|mesh| {
+                ran(mesh.subdivide_edges(&sides, params));
+                let verts = mesh.vert_keys();
+                verts[5..]
+                    .iter()
+                    .map(|&vert| mesh.vertex_normal(vert).as_dvec3())
+                    .collect::<Vec<DVec3>>()
+            });
+
+            assert_eq!(got.len(), want.len());
+            for (got, want) in got.iter().zip(&want) {
+                assert!(
+                    got.distance(*want) < 1.0e-6,
+                    "{cuts} cuts: {got:?}, want {want:?}"
+                );
+            }
+        }
+    }
+
+    /// §9.1.2: a lean of 0.006 radians is under the small-arc threshold and gives
+    /// no bow, while 0.008 is over it. The centre of so flat an arc is far away,
+    /// which leaves a few 1e-5 of rounding (§9.1.4).
+    #[test]
+    fn smooth_lays_a_small_arc_straight() {
+        for (lean, bows) in [(0.004f32, false), (0.006, false), (0.008, true)] {
+            for cuts in [1, 2] {
+                let mut mesh = LoopMesh::new();
+                let face = unit_quad(&mut mesh);
+                let verts = mesh.face_vert_keys(face);
+                let first = mesh.edge_keys()[0];
+                mesh.set_vertex_normal(verts[0], Vec3::new(-lean.sin(), 0.0, lean.cos()));
+                mesh.set_vertex_normal(verts[1], Vec3::new(lean.sin(), 0.0, lean.cos()));
+
+                let params = SubdivideParams::default().cuts(cuts).smooth(1.0);
+                ran(mesh.subdivide_edges(&[first], params));
+
+                for &vert in &mesh.vert_keys()[4..] {
+                    let height = mesh.vertex_position(vert).z;
+                    assert_eq!(height.abs() > 1.0e-3, bows, "lean {lean}: {height}");
+                    assert!(bows || height.abs() < 1.0e-4, "lean {lean}: {height}");
+                }
+            }
+        }
     }
 }

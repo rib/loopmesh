@@ -152,7 +152,8 @@ impl LoopMesh {
             let base_edges: Vec<EdgeKey> = base_edges_set.into_iter().collect();
 
             // `use_sphere` overloads `smooth` as the projection radius (§3): every
-            // inserted vert lands at `normalize(chord) * radius`, base corners stay.
+            // inserted vert lands at `normalize(chord) * radius`, and the base
+            // corners, already on the sphere, are projected onto it again.
             let params = SubdivideParams::default()
                 .cuts(cuts)
                 .use_sphere(true)
