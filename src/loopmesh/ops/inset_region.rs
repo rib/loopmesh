@@ -648,22 +648,22 @@ impl LoopMesh {
             // from the *tagged* inset face; the untagged neighbour never
             // contributes. Near loops (on the tagged edge `e_new`) take the
             // post-move, §7-rebaked live value; far loops (on the old edge
-            // `e_old`) take the pre-move §4.5 snapshot value, in swapped corner
-            // order to preserve the wall's winding.
+            // `e_old`) take the pre-move §4.5 snapshot value. In a quad wall
+            // both loops at one end read the inset-face corner at that end.
             if do_loop_interp {
                 // §6.2 source-loop correspondence: locate each near loop's
                 // inset-face source by a single radial hop across `e_new`,
                 // re-anchored to that near loop's own vertex (the
                 // "[other loop](BMESH_API.md)" primitive). The hop is
-                // topology-independent — it yields same-side output on a grid
-                // and opposite-looking output on a fan with no branch (§6.2.1).
+                // topology-independent: the rule is the same on a grid and on a
+                // fan (§6.2.1).
                 //
                 // The wall's two near loops sit on `e_new` (at v0_tag, v1_tag);
                 // their radial-other loops on `e_new` are the inset face's loops
                 // at the same corners. Each near loop copies its own source
-                // live; each far loop copies the *other* end's near source from
-                // the §4.5 snapshot, the cross forced by the §6.1
-                // opposite-order wall winding (far@P ← src@Q, far@Q ← src@P).
+                // live. In a quad wall each far loop copies the source at its
+                // own end too, from the §4.5 snapshot (far@P ← src@P,
+                // far@Q ← src@Q).
                 let mut near_at_v0: Option<LoopKey> = None;
                 let mut near_at_v1: Option<LoopKey> = None;
 
@@ -697,18 +697,12 @@ impl LoopMesh {
                         // tagged copy uses), read from the §4.5 snapshot. The
                         // far loop and the tagged copy `v?_tag` are the two
                         // copies of one original vertex, so the radial hop
-                        // re-anchors to that shared corner (§6.2: "re-anchored
-                        // to the loop's own vertex"). The §6.1 opposite-order
-                        // assembly places this in the crossed wall-cycle slot,
-                        // but the *source corner* is the same one — never the
-                        // other end. The non-interpolate path has no snapshot,
-                        // so the far loop keeps the live near-source value the
-                        // copy below seeds (near == far with no rebake), giving
-                        // a per-corner-uniform wall.
+                        // re-anchors to that shared corner (§6.2.1). The
+                        // non-interpolate path has no snapshot, so the far loop
+                        // copies the live near source (near == far with no
+                        // rebake), giving a per-corner-uniform wall.
                         let far_src = if wv == v0_un { src_v0 } else { src_v1 };
                         if let Some(far_src) = far_src {
-                            self.loop_attribs
-                                .copy_into(wl.as_usize(), far_src.as_usize());
                             if let Some(&(snap_idx, corner_idx)) = premove_corner.get(&far_src) {
                                 self.write_premove_corner(
                                     wl,
@@ -716,6 +710,9 @@ impl LoopMesh {
                                     corner_idx,
                                     &face_snapshots,
                                 );
+                            } else {
+                                self.loop_attribs
+                                    .copy_into(wl.as_usize(), far_src.as_usize());
                             }
                         }
                     }
@@ -1219,13 +1216,9 @@ impl LoopMesh {
         }
     }
 
-    /// INSET.md §6.2 far-loop write — overlay the tagged inset face's *pre-move*
-    /// customdata at one snapshot corner onto a wall loop. A one-hot weight on
-    /// the named corner reproduces that corner's snapshot value exactly for
-    /// every interpolable layer — the weighted sum re-normalises to a copy, the
-    /// integer round-trip is exact on it, and the disjunction sees only that one
-    /// positively-weighted source. NoInterp layers are left as the caller seeded
-    /// them (the live tagged value, which §7 never moved).
+    /// INSET.md §6.2 far-loop write — copy the tagged inset face's *pre-move*
+    /// customdata at one snapshot corner onto a wall loop. This is a copy and not
+    /// a one-hot blend: the blend rounds a large integer (`BMESH.md` §10.1.4).
     fn write_premove_corner(
         &mut self,
         dst: LoopKey,
@@ -1235,18 +1228,13 @@ impl LoopMesh {
     ) {
         let snapshot = &snapshots[snap_idx].loop_cd;
         // Caller contract: `corner_idx` names a real corner in this snapshot.
-        // A zero-corner snapshot would make the one-hot weight below an
-        // out-of-bounds write, so guard it as an invariant rather than letting
-        // it become a latent panic for a future caller.
         debug_assert!(
             corner_idx < snapshot.len(),
             "premove corner index {corner_idx} out of range for snapshot of {} corners",
             snapshot.len()
         );
-        let mut weights = vec![0.0_f32; snapshot.len()];
-        weights[corner_idx] = 1.0;
         self.loop_attribs
-            .interpolate_from_snapshot(dst.as_usize(), snapshot, &weights);
+            .restore_slot(dst.as_usize(), snapshot, corner_idx);
     }
 
     /// INSET.md §6.2 — the radial-other loop on `edge` re-anchored to the
@@ -2370,9 +2358,8 @@ mod tests {
         // physical corner (the same source the near loop at the matching
         // `v?_tag` reads), not the other end's. With no §7 rebake the inset-face
         // loops keep their original per-corner UVs, so each wall comes out
-        // UNIFORM PER CORNER: near and far at one physical corner agree, and the
-        // §6.1 winding cross is invisible in the values. A per-corner-distinct
-        // UV pins two facts:
+        // UNIFORM PER CORNER: near and far at one physical corner agree. A
+        // per-corner-distinct UV pins two facts:
         //   * every wall loop's UV is one of the wall's two TAGGED seam-corner
         //     UVs (never the untagged neighbour's value);
         //   * near and far at the same physical corner are equal (uniform).
@@ -2466,7 +2453,7 @@ mod tests {
         // every wall loop from the TAGGED inset face only (no untagged leak) and
         // keep each wall uniform per corner — the same invariants as the convex
         // grid case. A positional / "swap on the concave side" rule would leak or
-        // double-cross here.
+        // swap the ends here.
         let mut mesh = LoopMesh::new();
         let faces = make_grid_3x3_faces(&mut mesh);
         let l_region = [faces[0], faces[1], faces[3]];
@@ -2601,6 +2588,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// §6.2 — a wall's far loops *copy* the pre-move corner. A one-hot blend
+    /// would round the integer, which single precision cannot hold, skip the
+    /// string and drop the sparse row's zero entry (`BMESH.md` §10.1.4, §10.4.3).
+    #[test]
+    fn far_wall_loops_copy_the_premove_corner_without_rounding() {
+        let mut mesh = LoopMesh::new();
+        let faces = make_grid_3x3_faces(&mut mesh);
+        let centre = faces[4];
+        let id = mesh
+            .register_loop_attribute(ElementAttributeDesc::numeric("id", AttrType::I32))
+            .unwrap();
+        let label = mesh
+            .register_loop_attribute(ElementAttributeDesc::string("label"))
+            .unwrap();
+        let family = mesh
+            .register_loop_sparse_family(SparseFamilyDesc::summing("weights"))
+            .unwrap();
+        let corners: Vec<LoopKey> = mesh.iter_face_loops(centre).collect();
+        let mut expected = Vec::new();
+        for (corner, step) in corners.into_iter().zip(0..) {
+            let value = (1 << 24) + 1 + 2 * step;
+            let slot = corner.as_usize();
+            let attribs = mesh.loop_attribs_mut();
+            assert!(attribs.set_i32(id, slot, value));
+            assert!(attribs.set_string(label, slot, Some(value.to_string())));
+            assert!(attribs.set_sparse(SparseMember::new(family, 0), slot, 0.0));
+            assert!(attribs.set_sparse(SparseMember::new(family, 1), slot, 0.5));
+            expected.push((mesh.vertex_position(mesh.loop_vertex(corner)), value));
+        }
+
+        mesh.calc_face_normals();
+        let result = mesh.inset_region(
+            &[centre],
+            InsetRegionParams {
+                thickness: 0.2,
+                use_interpolate: true,
+                ..Default::default()
+            },
+        );
+
+        let mut far_loops = 0;
+        for &wall in &result.wall_faces {
+            for corner in mesh.iter_face_loops(wall) {
+                let position = mesh.vertex_position(mesh.loop_vertex(corner));
+                // The far verts are the ones the offset left in place.
+                let Some(&(_, value)) = expected.iter().find(|(at, _)| *at == position) else {
+                    continue;
+                };
+                far_loops += 1;
+                let slot = corner.as_usize();
+                let attribs = mesh.loop_attribs();
+                assert_eq!(attribs.get_i32(id, slot), Some(value));
+                assert_eq!(
+                    attribs.get_string(label, slot),
+                    Some(value.to_string().as_str())
+                );
+                assert_eq!(attribs.sparse_row(family, slot), [(0, 0.0), (1, 0.5)]);
+            }
+        }
+        assert_eq!(far_loops, 8, "two far loops on each of four walls");
     }
 
     #[test]

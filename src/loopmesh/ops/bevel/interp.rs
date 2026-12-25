@@ -616,8 +616,9 @@ impl LoopMesh {
     /// would stamp the donor corner's *no-interp* layers too, and BMESH.md §10.1.4
     /// says the blend does not touch those at all — whatever the destination block
     /// already holds survives, which after the §5.2.1 step-1 mint is `cd(v)`'s value.
-    /// The interpolable layers need no special case either: at a unit weight they
-    /// already come out bit-exact under every policy.
+    /// The interpolable layers need no special case either: what the blend gives at
+    /// a unit weight is the wanted value, including where it rounds an integer that
+    /// single precision cannot hold.
     pub(super) fn blend_corner_from_donor(&mut self, corner: LoopKey, donor: &CornerDonor) {
         let sample_position = self.vertex_position(self.loop_vertex(corner));
         self.blend_corner_from_donor_at(corner, donor, sample_position);

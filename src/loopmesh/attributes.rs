@@ -40,6 +40,12 @@ pub enum InterpPolicy {
     /// Weighted sum accumulated in floating point, then rounded **half away
     /// from zero** (`0.5 → 1`, `-0.5 → -1`). The 32-bit integer family.
     ///
+    /// An `I32` layer sums in single precision, as §10.1.4 specifies, so a blend
+    /// of equal sources need not give their value back. One source at weight 1
+    /// is exact up to 2²⁴. With several, the products and the sum round too,
+    /// which can put the result off by one from a few million up. A `U32` layer
+    /// has no counterpart there and sums in double.
+    ///
     /// The sum is **not** renormalised by its own weight total: §10.1.4 hands
     /// the layer a weight vector that already partitions unity, and dividing by
     /// a re-accumulated total would perturb the sum by a few ulp — enough to
@@ -1661,11 +1667,12 @@ fn round_half_away_from_zero(value: f32) -> f32 {
 }
 
 /// A bucket value viewed as `N` `f32` lanes, so one blend kernel serves the
-/// float, byte and boolean storages. `from_lanes` is where a byte bucket
-/// re-quantises (rounding half away from zero, saturating on overflow) and where
-/// a boolean bucket collapses back to a bit. The 32-bit integer storages are
-/// *not* here: they go through [`WideLane`], because `f32` cannot hold them
-/// exactly.
+/// float, byte, boolean and signed 32-bit integer storages. `from_lanes` is
+/// where a byte or integer bucket re-quantises (rounding half away from zero,
+/// saturating on overflow) and where a boolean bucket collapses back to a bit.
+///
+/// `f32` cannot hold every `i32`. That loss is the specified behaviour
+/// (`BMESH.md` §10.1.4), so `i32` belongs here and not with [`WideLane`].
 trait BlendLanes<const N: usize>: Copy {
     fn to_lanes(self) -> [f32; N];
     fn from_lanes(lanes: [f32; N]) -> Self;
@@ -1701,6 +1708,19 @@ impl BlendLanes<1> for u8 {
     #[inline]
     fn from_lanes(lanes: [f32; 1]) -> Self {
         round_half_away_from_zero(lanes[0]) as u8
+    }
+}
+
+impl BlendLanes<1> for i32 {
+    #[inline]
+    fn to_lanes(self) -> [f32; 1] {
+        [self as f32]
+    }
+    #[inline]
+    fn from_lanes(lanes: [f32; 1]) -> Self {
+        // Float→int `as` saturates at the type's bounds, which is the wanted
+        // behaviour for a blend that overshot the lattice.
+        round_half_away_from_zero(lanes[0]) as i32
     }
 }
 
@@ -1796,9 +1816,9 @@ fn blend_lanes<const N: usize>(
 }
 
 /// The wide (`f64`-accumulating) blend kernel. Kept apart from [`blend_lanes`]
-/// so the double-precision layer *and* the 32-bit integer layers accumulate
-/// wider than their sources: an `f32` accumulator quantises above 2²⁴, which
-/// would make even a one-hot weight vector a lossy "copy".
+/// for the `F64` and `U32` layers. `BMESH.md` §10.1.4 describes neither type, so
+/// no rule fixes their precision, and an `f32` sum would lose values both can
+/// hold.
 #[inline]
 fn blend_wide(policy: InterpPolicy, sources: impl Iterator<Item = (f32, f64)>) -> Option<f64> {
     match policy {
@@ -1833,9 +1853,9 @@ fn blend_wide(policy: InterpPolicy, sources: impl Iterator<Item = (f32, f64)>) -
 }
 
 /// A bucket value blended through the wide kernel: the `f64` layer (itself) and
-/// the 32-bit integer layers, whose magnitudes outrun `f32`'s exact range.
-/// `from_wide` is where an integer bucket re-quantises — rounding half away from
-/// zero, saturating on overflow.
+/// the unsigned 32-bit layer, whose magnitudes outrun `f32`'s exact range.
+/// `from_wide` is where the integer bucket re-quantises — rounding half away
+/// from zero, saturating on overflow.
 trait WideLane: Copy {
     fn to_wide(self) -> f64;
     fn from_wide(value: f64) -> Self;
@@ -1849,19 +1869,6 @@ impl WideLane for f64 {
     #[inline]
     fn from_wide(value: f64) -> Self {
         value
-    }
-}
-
-impl WideLane for i32 {
-    #[inline]
-    fn to_wide(self) -> f64 {
-        self as f64
-    }
-    #[inline]
-    fn from_wide(value: f64) -> Self {
-        // Float→int `as` saturates at the type's bounds, which is the wanted
-        // behaviour for a blend that overshot the lattice.
-        value.round() as i32
     }
 }
 
@@ -2007,7 +2014,7 @@ fn apply_interp_from_snapshot(
         }
         (AttributeStorage::I32(b), SnapshotValues::I32(src)) => {
             if let Some(v) = attrs.attributes_i32.get_mut(b) {
-                blend_bucket_wide_from_snapshot(v, dst, src, weights, policy);
+                blend_bucket_from_snapshot(v, dst, src, weights, policy);
             }
         }
         (AttributeStorage::U32(b), SnapshotValues::U32(src)) => {
@@ -2075,7 +2082,7 @@ fn apply_interp(
         }
         AttributeStorage::I32(b) => {
             if let Some(v) = attrs.attributes_i32.get_mut(b) {
-                blend_bucket_wide(v, dst, sources, policy);
+                blend_bucket(v, dst, sources, policy);
             }
         }
         AttributeStorage::U32(b) => {
@@ -2784,25 +2791,104 @@ mod tests {
         );
     }
 
+    /// Blend `sources` into a fresh slot on the live path and on the snapshot
+    /// path, in that order, through an `I32` layer under `policy`.
+    fn blend_i32_on_each_path(policy: InterpPolicy, sources: &[(i32, f32)]) -> [i32; 2] {
+        let mut mesh = LoopMesh::new();
+        let slots: Vec<usize> = sources
+            .iter()
+            .map(|_| mesh.create_vertex(Vec3::ZERO).as_usize())
+            .collect();
+        let [live, from_snapshot] = [(); 2].map(|()| mesh.create_vertex(Vec3::X).as_usize());
+        let layer = mesh
+            .register_vertex_attribute(
+                ElementAttributeDesc::numeric("id", AttrType::I32).with_interp(policy),
+            )
+            .unwrap();
+        let attribs = mesh.vertex_attribs_mut();
+        for (&slot, &(value, _)) in slots.iter().zip(sources) {
+            assert!(attribs.set_i32(layer, slot, value));
+        }
+        let weights: Vec<f32> = sources.iter().map(|&(_, weight)| weight).collect();
+        let snapshot = attribs.snapshot_slots(&slots);
+        attribs.interpolate_from_snapshot(from_snapshot, &snapshot, &weights);
+        let plan: Vec<(f32, usize)> = weights.into_iter().zip(slots).collect();
+        attribs.interpolate_into(live, &plan);
+        [live, from_snapshot].map(|slot| attribs.get_i32(layer, slot).unwrap())
+    }
+
+    /// `BMESH.md` §10.1.4: each source, each product and the running sum are
+    /// single precision. That settles ties, and no weight vector is exempt from
+    /// it, so a one-hot blend rounds above 2^24 where a copy would not.
     #[test]
-    fn i32_blend_accumulates_wider_than_f32() {
-        // An f32 accumulator quantises above 2^24, which would make even a
-        // one-hot weight vector a lossy copy — the premove-corner overlay of
-        // INSET.md §6.2 depends on that copy being exact.
+    fn i32_blend_sums_in_single_precision_on_each_path() {
+        const FIVE_SIXTHS: f32 = 5.0 / 6.0;
+        const ONE_SIXTH: f32 = 1.0 / 6.0;
+        const TWO_TO_THE_24: i32 = 1 << 24;
+        let cases: [(&[(i32, f32)], i32); 7] = [
+            // Exactly 2.5 in single precision, just under it in double.
+            (&[(3, FIVE_SIXTHS), (0, ONE_SIXTH)], 3),
+            (&[(-3, FIVE_SIXTHS), (0, ONE_SIXTH)], -3),
+            (&[(TWO_TO_THE_24 + 1, 1.0)], TWO_TO_THE_24),
+            (&[(TWO_TO_THE_24 + 1, 1.0), (7, 0.0)], TWO_TO_THE_24),
+            (
+                &[(TWO_TO_THE_24 + 1, 0.5), (TWO_TO_THE_24 + 1, 0.5)],
+                TWO_TO_THE_24,
+            ),
+            // The sum itself is single precision, and runs in source order.
+            (&[(TWO_TO_THE_24, 1.0), (1, 1.0), (-TWO_TO_THE_24, 1.0)], 0),
+            (&[(TWO_TO_THE_24, 1.0), (-TWO_TO_THE_24, 1.0), (1, 1.0)], 1),
+        ];
         assert_eq!(
-            blend_i32_into_fresh_vertex([2_000_000_001, 7], [1.0, 0.0]),
-            2_000_000_001
+            cases.map(|(sources, _)| blend_i32_on_each_path(InterpPolicy::RoundedLinear, sources)),
+            cases.map(|(_, expected)| [expected; 2])
         );
+    }
+
+    /// An `I32` layer opted into another policy sums as it would under its own,
+    /// then divides by the weight total, or takes the disjunction.
+    #[test]
+    fn i32_layer_keeps_single_precision_under_an_overriding_policy() {
+        let cases: [(InterpPolicy, &[(i32, f32)], i32); 5] = [
+            (InterpPolicy::Linear, &[(3, 1.0), (5, 1.0)], 4),
+            (InterpPolicy::Linear, &[(2, 1.0), (3, 1.0)], 3),
+            (InterpPolicy::Linear, &[((1 << 24) + 1, 1.0)], 1 << 24),
+            (InterpPolicy::Disjunction, &[(0, 0.875), (5, 0.125)], 1),
+            (InterpPolicy::Disjunction, &[(0, 1.0), (5, 0.0)], 0),
+        ];
         assert_eq!(
-            blend_i32_into_fresh_vertex([-2_000_000_001, 7], [1.0, 0.0]),
-            -2_000_000_001
+            cases.map(|(policy, sources, _)| blend_i32_on_each_path(policy, sources)),
+            cases.map(|(_, _, expected)| [expected; 2])
         );
-        // And a genuine blend of two large sources lands between them, rather
-        // than on the nearest float-representable multiple of 128.
-        assert_eq!(
-            blend_i32_into_fresh_vertex([2_000_000_000, 2_000_000_002], [0.5, 0.5]),
-            2_000_000_001
-        );
+    }
+
+    /// The layers with no counterpart in `BMESH.md` §10.1.4 sum in double, so a
+    /// one-hot blend copies every value of theirs.
+    #[test]
+    fn u32_and_f64_one_hot_blends_copy_exactly_on_each_path() {
+        let mut mesh = LoopMesh::new();
+        let [source, other, live, from_snapshot] =
+            [(); 4].map(|()| mesh.create_vertex(Vec3::ZERO).as_usize());
+        let unsigned = mesh
+            .register_vertex_attribute(ElementAttributeDesc::numeric("unsigned", AttrType::U32))
+            .unwrap();
+        let double = mesh
+            .register_vertex_attribute(ElementAttributeDesc::numeric("double", AttrType::F64))
+            .unwrap();
+        let attribs = mesh.vertex_attribs_mut();
+        assert!(attribs.set_u32(unsigned, source, u32::MAX));
+        assert!(attribs.set_u32(unsigned, other, 7));
+        assert!(attribs.set_f64(double, source, 1.0 / 3.0));
+        assert!(attribs.set_f64(double, other, 7.0));
+
+        let snapshot = attribs.snapshot_slots(&[source, other]);
+        attribs.interpolate_from_snapshot(from_snapshot, &snapshot, &[1.0, 0.0]);
+        attribs.interpolate_into(live, &[(1.0, source), (0.0, other)]);
+
+        for slot in [live, from_snapshot] {
+            assert_eq!(attribs.get_u32(unsigned, slot), Some(u32::MAX));
+            assert_eq!(attribs.get_f64(double, slot), Some(1.0 / 3.0));
+        }
     }
 
     #[test]
@@ -2817,6 +2903,13 @@ mod tests {
             blend_i32_into_fresh_vertex([i32::MIN, i32::MIN], [1.0, 1.0]),
             i32::MIN
         );
+        // Single precision rounds `i32::MAX` up to 2^31, one past the range.
+        for bound in [i32::MAX, i32::MIN] {
+            assert_eq!(
+                blend_i32_on_each_path(InterpPolicy::RoundedLinear, &[(bound, 1.0)]),
+                [bound; 2]
+            );
+        }
     }
 
     #[test]
@@ -3123,36 +3216,6 @@ mod tests {
             mesh.vertex_attribs().get_bool(flag, dst.as_usize()),
             Some(true),
             "the 0.125-weight `true` still dilates through the snapshot path"
-        );
-    }
-
-    #[test]
-    fn snapshot_one_hot_weight_copies_a_large_integer_exactly() {
-        // The premove-corner overlay (INSET.md §6.2) is a one-hot snapshot
-        // blend, and it claims to reproduce the captured corner exactly. That
-        // holds for an integer only because the accumulator is wider than f32.
-        let mut mesh = LoopMesh::new();
-        let a = mesh.create_vertex(Vec3::ZERO);
-        let b = mesh.create_vertex(Vec3::X);
-        let dst = mesh.create_vertex(Vec3::Y);
-        let id = mesh
-            .register_vertex_attribute(ElementAttributeDesc::numeric(
-                AttributeKey::custom("id"),
-                AttrType::I32,
-            ))
-            .unwrap();
-        mesh.vertex_attribs_mut()
-            .set_i32(id, a.as_usize(), 2_000_000_001);
-        mesh.vertex_attribs_mut().set_i32(id, b.as_usize(), -5);
-
-        let snapshot = mesh
-            .vertex_attribs()
-            .snapshot_slots(&[a.as_usize(), b.as_usize()]);
-        mesh.vertex_attribs_mut()
-            .interpolate_from_snapshot(dst.as_usize(), &snapshot, &[1.0, 0.0]);
-        assert_eq!(
-            mesh.vertex_attribs().get_i32(id, dst.as_usize()),
-            Some(2_000_000_001)
         );
     }
 }

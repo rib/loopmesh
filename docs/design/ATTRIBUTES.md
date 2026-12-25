@@ -112,6 +112,18 @@ of the element that last used it.
 else. `ElementAttributeDesc::with_interp` overrides it per layer, and `ElementAttributeDesc::color`
 opts a `Vec4U8` colour into `Linear`.
 
+The type also fixes the precision of the sum. An `I32` layer converts each source to single
+precision, multiplies it by its `f32` weight and sums in single precision, in source order, as BMesh
+does. This decides results on small integers: 3 and 0 at the weights nearest 5/6 and 1/6 give 3,
+where a double-precision sum gives 2. It also means that a blend of equal sources need not give their
+value back. One source at weight 1 is exact up to 2^24, and 16777217 gives 16777216. With several
+sources the products and the sum round too, which can put the result off by one from a few million
+up. The `F32`, vector, `U8` and `Vec4U8` layers sum in
+single precision too. `U32` and `F64` layers sum in double precision, because BMesh has neither type
+to match and single precision would lose values they can hold. An integer result past the type's
+range saturates. `with_interp` changes the policy and not the precision: an `I32` layer set to
+`Linear` takes the same single-precision sum, divides it by the weight total and rounds.
+
 `interpolate_into(dst, sources)` blends every layer of the domain into `dst` from weighted source
 slots. A layer with `NoInterp` is skipped, so the destination keeps what it held. A source set
 whose weights total zero leaves the summing policies' destinations untouched and makes
