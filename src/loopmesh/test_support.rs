@@ -159,3 +159,158 @@ impl DistinctCornerMesh {
         (self.mesh.face_material_index(face), values)
     }
 }
+
+/// One dense layer of each kind no blend writes: the three types that define no
+/// interpolation, and a float layer opted out of its own.
+pub(crate) struct UnblendedLayers {
+    label: ElementAttributeKey,
+    byte: ElementAttributeKey,
+    bytes: ElementAttributeKey,
+    opted_out: ElementAttributeKey,
+}
+
+/// What an element holds in [`UnblendedLayers`], in declaration order.
+pub(crate) type UnblendedValues = (Option<String>, u8, [u8; 4], f32);
+
+/// The values [`UnblendedLayers::write`] gives the element numbered `id`, none
+/// of them a layer default for `id > 0`.
+pub(crate) fn unblended_values(id: u8) -> UnblendedValues {
+    (
+        Some(format!("element {id}")),
+        id,
+        [id, id + 1, id + 2, id + 3],
+        f32::from(id) + 0.5,
+    )
+}
+
+impl UnblendedLayers {
+    pub(crate) fn register(
+        mut register: impl FnMut(ElementAttributeDesc) -> anyhow::Result<ElementAttributeKey>,
+    ) -> Self {
+        Self {
+            label: register(ElementAttributeDesc::string("label")).unwrap(),
+            byte: register(ElementAttributeDesc::numeric("byte", AttrType::U8)).unwrap(),
+            bytes: register(ElementAttributeDesc::numeric("bytes", AttrType::Vec4U8)).unwrap(),
+            opted_out: register(
+                ElementAttributeDesc::numeric("opted_out", AttrType::F32)
+                    .with_interp(InterpPolicy::NoInterp),
+            )
+            .unwrap(),
+        }
+    }
+
+    pub(crate) fn write(&self, attribs: &mut ElementAttributes, slot: usize, id: u8) {
+        let (label, byte, bytes, opted_out) = unblended_values(id);
+        assert!(attribs.set_string(self.label, slot, label));
+        assert!(attribs.set_u8(self.byte, slot, byte));
+        assert!(attribs.set_vec4u8(self.bytes, slot, bytes));
+        assert!(attribs.set_f32(self.opted_out, slot, opted_out));
+    }
+
+    pub(crate) fn read(&self, attribs: &ElementAttributes, slot: usize) -> UnblendedValues {
+        (
+            attribs.get_string(self.label, slot).map(str::to_string),
+            attribs.get_u8(self.byte, slot).unwrap(),
+            attribs.get_vec4u8(self.bytes, slot).unwrap(),
+            attribs.get_f32(self.opted_out, slot).unwrap(),
+        )
+    }
+}
+
+/// Two triangles on one edge, the first running along it from `start` to `end`
+/// and the second from `end` to `start`, with [`UnblendedLayers`] on vertices,
+/// edges and corners. Every vertex, edge and corner holds its own id.
+pub(crate) struct OpposedTriangles {
+    pub(crate) mesh: LoopMesh,
+    pub(crate) start: VertexKey,
+    pub(crate) end: VertexKey,
+    pub(crate) edge: EdgeKey,
+    pub(crate) faces: [FaceKey; 2],
+    pub(crate) vertex_layers: UnblendedLayers,
+    pub(crate) edge_layers: UnblendedLayers,
+    pub(crate) corner_layers: UnblendedLayers,
+}
+
+impl OpposedTriangles {
+    pub(crate) const START_ID: u8 = 1;
+    pub(crate) const END_ID: u8 = 2;
+    pub(crate) const EDGE_ID: u8 = 50;
+    /// The id of each face's corner where its run along the edge starts.
+    pub(crate) const RUN_START_IDS: [u8; 2] = [101, 111];
+
+    pub(crate) fn new() -> Self {
+        let mut mesh = LoopMesh::new();
+        let start = mesh.create_vertex(Vec3::ZERO);
+        let end = mesh.create_vertex(Vec3::X);
+        let above = mesh.create_vertex(Vec3::Y);
+        let below = mesh.create_vertex(-Vec3::Y);
+        let edge = mesh.create_edge([start, end], EdgeCreateFlags::NONE);
+        let faces = [[start, end, above], [end, start, below]]
+            .map(|cycle| mesh.face_create_verts(&cycle, FaceCreateFlags::NONE));
+
+        let vertex_layers = UnblendedLayers::register(|desc| mesh.register_vertex_attribute(desc));
+        let edge_layers = UnblendedLayers::register(|desc| mesh.register_edge_attribute(desc));
+        let corner_layers = UnblendedLayers::register(|desc| mesh.register_loop_attribute(desc));
+        for (vertex, id) in [
+            (start, Self::START_ID),
+            (end, Self::END_ID),
+            (above, 3),
+            (below, 4),
+        ] {
+            vertex_layers.write(&mut mesh.vertex_attribs, vertex.as_usize(), id);
+        }
+        for (other, id) in mesh.edge_keys().into_iter().zip(60..) {
+            let id = if other == edge { Self::EDGE_ID } else { id };
+            edge_layers.write(&mut mesh.edge_attribs, other.as_usize(), id);
+        }
+        for ((face, run_start), first_id) in
+            faces.into_iter().zip([start, end]).zip(Self::RUN_START_IDS)
+        {
+            let mut corner = mesh
+                .iter_face_loops(face)
+                .find(|&corner| mesh.loop_vertex(corner) == run_start)
+                .unwrap();
+            for id in first_id..first_id + 3 {
+                corner_layers.write(&mut mesh.loop_attribs, corner.as_usize(), id);
+                corner = mesh.loop_next(corner);
+            }
+        }
+
+        Self {
+            mesh,
+            start,
+            end,
+            edge,
+            faces,
+            vertex_layers,
+            edge_layers,
+            corner_layers,
+        }
+    }
+
+    pub(crate) fn corners_at(&self, vertex: VertexKey) -> [LoopKey; 2] {
+        self.faces.map(|face| {
+            self.mesh
+                .iter_face_loops(face)
+                .find(|&corner| self.mesh.loop_vertex(corner) == vertex)
+                .unwrap()
+        })
+    }
+
+    pub(crate) fn vertex_values(&self, vertex: VertexKey) -> UnblendedValues {
+        self.vertex_layers
+            .read(&self.mesh.vertex_attribs, vertex.as_usize())
+    }
+
+    pub(crate) fn edge_values(&self, edge: EdgeKey) -> UnblendedValues {
+        self.edge_layers
+            .read(&self.mesh.edge_attribs, edge.as_usize())
+    }
+
+    pub(crate) fn corner_values(&self, vertex: VertexKey) -> [UnblendedValues; 2] {
+        self.corners_at(vertex).map(|corner| {
+            self.corner_layers
+                .read(&self.mesh.loop_attribs, corner.as_usize())
+        })
+    }
+}

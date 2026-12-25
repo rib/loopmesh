@@ -4,8 +4,10 @@
 //! asserts the new element's attribute matches the interp semantics
 //! documented in `bmesh-guides/BMESH.md`:
 //!
-//! - `edge_split(e, near, fac)` — new vertex attrib = `(1-fac)*near + fac*far`;
-//!   new edge attrib = source edge's value (copy).
+//! - `edge_split(e, near, fac)` — new vertex attrib = `(1-fac)*near + fac*far`,
+//!   or a copy of `near`'s value in a layer that does not interpolate
+//!   (`bmesh-guides/RADIAL_EDGE_STRUCTURE.md` §10.1); new edge attrib = source
+//!   edge's value (copy).
 //! - `face_split(f, v1, v2)` — new face attrib = source face's value.
 //! - `face_poke(f)` — centre vertex attrib = uniform average of corners;
 //!   each spawned face attrib = source face's value.
@@ -311,7 +313,7 @@ fn edge_collapse_blends_survivor_vertex_50_50() {
 }
 
 #[test]
-fn no_interp_policy_leaves_destination_unchanged() {
+fn no_interp_layer_is_copied_by_edge_split_and_skipped_by_a_blend() {
     let mut mesh = LoopMesh::new();
     let v0 = mesh.create_vertex(Vec3::ZERO);
     let v1 = mesh.create_vertex(Vec3::X);
@@ -329,16 +331,30 @@ fn no_interp_policy_leaves_destination_unchanged() {
         .set_f32(opaque, v1.as_usize(), 99.0);
 
     let (v_new, _) = mesh.edge_split(e, v0, 0.5);
-    // NoInterp must leave the default-initialised value (0.0) in place.
-    let got = mesh
-        .vertex_attribs()
-        .get_f32(opaque, v_new.as_usize())
-        .unwrap();
-    assert_eq!(got, 0.0);
+    // The split copies the vertex the factor is measured from.
+    assert_eq!(
+        mesh.vertex_attribs().get_f32(opaque, v_new.as_usize()),
+        Some(42.0)
+    );
+    let (v_from_far_end, _) = mesh.edge_split(e, v1, 0.5);
+    assert_eq!(
+        mesh.vertex_attribs()
+            .get_f32(opaque, v_from_far_end.as_usize()),
+        Some(99.0)
+    );
+
+    // The blend itself writes nothing: the destination keeps what it held.
+    let attribs = mesh.vertex_attribs_mut();
+    assert!(attribs.set_f32(opaque, v_new.as_usize(), 7.0));
+    attribs.interpolate_into(
+        v_new.as_usize(),
+        &[(0.5, v0.as_usize()), (0.5, v1.as_usize())],
+    );
+    assert_eq!(attribs.get_f32(opaque, v_new.as_usize()), Some(7.0));
 }
 
 #[test]
-fn string_attribute_is_not_interpolated_on_edge_split() {
+fn string_attribute_is_copied_from_the_near_vertex_on_edge_split() {
     let mut mesh = LoopMesh::new();
     let v0 = mesh.create_vertex(Vec3::ZERO);
     let v1 = mesh.create_vertex(Vec3::X);
@@ -353,14 +369,18 @@ fn string_attribute_is_not_interpolated_on_edge_split() {
         .set_string(note, v1.as_usize(), Some("from-v1".to_string()));
 
     let (v_new, _) = mesh.edge_split(e, v0, 0.5);
-    // A string layer's type defines no interpolation (BMESH.md §10.1.4): the
-    // blend neither synthesises a value nor copies one from an endpoint, so the
-    // freshly minted vertex keeps its default (no string).
-    let got = mesh
-        .vertex_attribs()
-        .get_string(note, v_new.as_usize())
-        .map(|s| s.to_string());
-    assert_eq!(got, None);
+    // A string layer's type defines no interpolation (BMESH.md §10.1.4), so it
+    // keeps the split's copy of the vertex the factor is measured from.
+    assert_eq!(
+        mesh.vertex_attribs().get_string(note, v_new.as_usize()),
+        Some("from-v0")
+    );
+    let (v_from_far_end, _) = mesh.edge_split(e, v1, 0.5);
+    assert_eq!(
+        mesh.vertex_attribs()
+            .get_string(note, v_from_far_end.as_usize()),
+        Some("from-v1")
+    );
 }
 
 // ----- Loop-attribute interpolation -----

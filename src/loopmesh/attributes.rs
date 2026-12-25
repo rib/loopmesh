@@ -1233,19 +1233,51 @@ impl ElementAttributes {
     /// value, and every sparse family's row is duplicated exactly. Useful for
     /// ops that duplicate an element without blending (e.g.
     /// `euler_vert_separate`, `face_split` inheriting the source face's
-    /// attribute values).
+    /// attribute values). Only a string, or a sparse row too long for its inline
+    /// storage, can allocate.
     pub fn copy_into(&mut self, dst_slot: usize, src_slot: usize) {
-        if dst_slot == src_slot {
+        if dst_slot == src_slot || self.is_empty() {
             return;
         }
-        let plan: SmallVec<[AttributeStorage; 8]> =
-            self.attributes.iter().map(|(_, d)| d.storage).collect();
-
-        for storage in plan {
-            apply_copy(self, dst_slot, src_slot, storage);
+        // Destructured so that a new bucket type does not compile until it is
+        // copied too.
+        let Self {
+            attributes: _,
+            attributes_bool,
+            attributes_u8,
+            attributes_i32,
+            attributes_u32,
+            attributes_f32,
+            attributes_f64,
+            attributes_vec2,
+            attributes_vec3,
+            attributes_vec4,
+            attributes_vec4u8,
+            attributes_string,
+            sparse_families,
+        } = self;
+        macro_rules! copy_in {
+            ($($buckets:ident),* $(,)?) => {
+                $(for values in $buckets {
+                    clone_within(values, dst_slot, src_slot);
+                })*
+            };
         }
-        for family in &mut self.sparse_families {
-            copy_row_within(&mut family.rows, dst_slot, src_slot);
+        copy_in!(
+            attributes_bool,
+            attributes_u8,
+            attributes_i32,
+            attributes_u32,
+            attributes_f32,
+            attributes_f64,
+            attributes_vec2,
+            attributes_vec3,
+            attributes_vec4,
+            attributes_vec4u8,
+            attributes_string,
+        );
+        for family in sparse_families {
+            clone_within(&mut family.rows, dst_slot, src_slot);
         }
     }
 

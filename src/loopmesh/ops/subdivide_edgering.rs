@@ -185,9 +185,10 @@ struct StripQuad {
 }
 
 /// Phase-one record for one rung: the new midpoints in `near → far` order
-/// (§3.3 directional), together with the `near` endpoint they were measured
-/// from. Phase two reverses this run when a quad reads the rung from its far
-/// endpoint so the level index stays a consistent cross-strip position.
+/// (§6.1.1), together with the `near` endpoint they are indexed from, the
+/// rung's first stored one. Phase two reverses this run when a quad reads the
+/// rung from its far endpoint so the level index stays a consistent cross-strip
+/// position.
 struct RungCuts {
     near: VertexKey,
     /// `midpoints[j]` is the level-`(j+1)` cut vert (`t = (j+1)/(N+1)` from
@@ -689,17 +690,17 @@ impl LoopMesh {
         };
 
         // Phase one (§3 / §6.1.1): multi-cut each rung into `N + 1` equal
-        // segments, recording the `N` midpoints in `near → far` order. The
-        // directional run is the load-bearing detail (§6.1.1) — phase two
-        // aligns level `j` across adjacent rungs by reading each rung from the
-        // endpoint on the shared rail. `edge_split_n` runs the §3.3 directional
-        // multi-cut, applying the two-source-linear vert/loop/edge blend at
-        // each `t_j = j/(N+1)`. The chord positions it writes are the LINEAR
-        // placement; PATH/SURFACE overwrite them below.
+        // segments, recording the `N` midpoints in `near → far` order, which
+        // phase two needs to align level `j` across adjacent rungs. The cuts
+        // themselves start from the *second* stored endpoint: that decides which
+        // end an unblended layer copies and which way an integer layer's
+        // rounding runs. The chord positions `edge_split_n` writes are the
+        // LINEAR placement; PATH/SURFACE overwrite them below.
         let mut rung_cuts: HashMap<EdgeKey, RungCuts> = HashMap::with_capacity(rung_set.len());
         for &rung in &rung_set {
-            let [near, _far] = self.edge_vert_keys(rung);
-            let midpoints = self.edge_split_n(rung, near, cuts);
+            let [near, far] = self.edge_vert_keys(rung);
+            let mut midpoints = self.edge_split_n(rung, far, cuts);
+            midpoints.reverse();
             result.verts.extend_from_slice(&midpoints);
             rung_cuts.insert(rung, RungCuts { near, midpoints });
         }
@@ -1600,6 +1601,59 @@ mod tests {
         assert_eq!(result.faces.len(), 9, "(N+1)·k fill quads");
         for &f in &result.faces {
             assert_eq!(mesh.face_len(f), 4, "every fill fragment is a quad");
+        }
+    }
+
+    /// §6.1.1 — each rung is cut from its second stored endpoint, whichever rail
+    /// that is on, while the cut verts stay indexed from the first. The integer
+    /// layer rounds at every cut, so it tells the two directions apart: from the
+    /// first endpoint, 28 to 47 would give 34 and 41.
+    #[test]
+    fn rungs_are_cut_from_their_second_stored_endpoint() {
+        let mut mesh = LoopMesh::new();
+        let [b0, b1, t1, t0] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .map(|(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.0)));
+        // The second rung is stored from the other rail.
+        let stored = [[b0, t0], [t1, b1]];
+        let rungs = stored.map(|ends| mesh.create_edge(ends, EdgeCreateFlags::NONE));
+        mesh.face_create_verts(&[b0, b1, t1, t0], FaceCreateFlags::NONE);
+        let count = mesh
+            .register_vertex_attribute(ElementAttributeDesc::numeric("count", AttrType::I32))
+            .unwrap();
+        let label = mesh
+            .register_vertex_attribute(ElementAttributeDesc::string("label"))
+            .unwrap();
+        for [first, second] in stored {
+            for (vertex, value, name) in [(first, 28, "first"), (second, 47, "second")] {
+                let attribs = mesh.vertex_attribs_mut();
+                assert!(attribs.set_i32(count, vertex.as_usize(), value));
+                assert!(attribs.set_string(label, vertex.as_usize(), Some(name.to_string())));
+            }
+        }
+
+        let result = mesh.subdivide_edgering(&rungs, cuts(2));
+
+        assert_eq!(result.verts.len(), 4);
+        for run in result.verts.chunks(2) {
+            let attribs = mesh.vertex_attribs();
+            let counts: Vec<_> = run
+                .iter()
+                .map(|vert| attribs.get_i32(count, vert.as_usize()).unwrap())
+                .collect();
+            assert_eq!(counts, [35, 41]);
+            for vert in run {
+                assert_eq!(attribs.get_string(label, vert.as_usize()), Some("second"));
+            }
+        }
+        // Each cross-cut joins verts at one height, so the levels still line up.
+        for &vert in &result.verts {
+            let position = mesh.vertex_position(vert);
+            let mate = result.verts.iter().copied().find(|&other| {
+                let other_position = mesh.vertex_position(other);
+                other != vert && (other_position.y - position.y).abs() < 1e-5
+            });
+            let mate = mate.expect("the other rung has a vert at this height");
+            assert!(mesh.query_edge_exists(vert, mate).is_some());
         }
     }
 

@@ -154,17 +154,17 @@ fn write_sums(row: &mut SparseRow, sums: &[(u32, f32)]) {
     row.extend_from_slice(sums);
 }
 
-/// Copy `rows[src]` over `rows[dst]` exactly, reusing `dst`'s heap buffer when
-/// it has one.
-pub(crate) fn copy_row_within(rows: &mut [SparseRow], dst: usize, src: usize) {
-    if dst == src || dst >= rows.len() || src >= rows.len() {
+/// Copy `values[src]` over `values[dst]` exactly, reusing `dst`'s heap buffer
+/// when it has one.
+pub(crate) fn clone_within<T: Clone>(values: &mut [T], dst: usize, src: usize) {
+    if dst == src || dst >= values.len() || src >= values.len() {
         return;
     }
     let (source, destination) = if src < dst {
-        let (low, high) = rows.split_at_mut(dst);
+        let (low, high) = values.split_at_mut(dst);
         (&low[src], &mut high[0])
     } else {
-        let (low, high) = rows.split_at_mut(src);
+        let (low, high) = values.split_at_mut(src);
         (&high[0], &mut low[dst])
     };
     destination.clone_from(source);

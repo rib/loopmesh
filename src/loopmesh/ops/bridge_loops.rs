@@ -1089,7 +1089,8 @@ mod tests {
     use glam::Vec3;
 
     use crate::loopmesh::test_support::{
-        corner_id, distinct_corner_mesh, source_material, DistinctCornerMesh,
+        corner_id, distinct_corner_mesh, source_material, unblended_values, DistinctCornerMesh,
+        UnblendedLayers,
     };
     use crate::loopmesh::*;
 
@@ -1604,6 +1605,39 @@ mod tests {
         assert_eq!(survivor_row(0.0), A_ROW);
         assert_eq!(survivor_row(1.0), B_ROW);
         assert_eq!(survivor_row(0.5), [(1, 0.25), (3, 0.375)]);
+    }
+
+    /// §8 — a layer no blend writes keeps the survivor's own value at a middle
+    /// factor. The merge creates no vertex, so nothing is copied from A.
+    #[test]
+    fn merge_at_a_middle_factor_keeps_the_survivors_unblended_layers() {
+        let mut mesh = LoopMesh::new();
+        let (a, _) = open_chain(
+            &mut mesh,
+            &[Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0)],
+        );
+        let (b, _) = open_chain(
+            &mut mesh,
+            &[Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)],
+        );
+        let layers = UnblendedLayers::register(|desc| mesh.register_vertex_attribute(desc));
+        for (&vertex, id) in a.iter().chain(&b).zip(1..) {
+            layers.write(mesh.vertex_attribs_mut(), vertex.as_usize(), id);
+        }
+
+        let as_loop = |verts: &[VertexKey]| super::EdgeLoop {
+            verts: verts.to_vec(),
+            closed: false,
+            centre: Vec3::ZERO,
+        };
+        mesh.bridge_merge_pair(&as_loop(&a), &as_loop(&b), 0.5);
+
+        for (&survivor, id) in b.iter().zip(3..) {
+            assert_eq!(
+                layers.read(mesh.vertex_attribs(), survivor.as_usize()),
+                unblended_values(id)
+            );
+        }
     }
 
     /// §3.1 — unequal loop lengths under `use_merge` cancel, mesh unchanged.

@@ -1,5 +1,3 @@
-use smallvec::SmallVec;
-
 use crate::loopmesh::math::lerp_one_term;
 use crate::loopmesh::*;
 
@@ -9,6 +7,11 @@ impl LoopMesh {
     /// places the new vertex on top of `near_vertex` and `fac == 1` on
     /// top of the far endpoint. Returns `(new_vertex, new_edge)` — same
     /// shape as the underlying SEMV call.
+    ///
+    /// Layers that interpolate are blended at `fac` on the new vertex and
+    /// loops. The rest keep the raw split's copy
+    /// (`bmesh-guides/RADIAL_EDGE_STRUCTURE.md` §10.1), except that at
+    /// `fac >= 1` the vertex copies every layer of the far endpoint.
     pub fn edge_split(
         &mut self,
         edge: EdgeKey,
@@ -23,49 +26,41 @@ impl LoopMesh {
         let p_near = self.vertex_position(near_vertex);
         let p_far = self.vertex_position(far);
 
-        // Pre-SEMV loop-attrib snapshot. For each loop on `edge`'s radial,
-        // record (l, l.face_loop_links.next, is_at_near_side). SEMV inserts
-        // a new loop between l and l.next in the face cycle — that's the
-        // loop we need to interpolate, sourced from the original `l` and
-        // `l_next`. Skipped entirely if no loop attribs are registered
-        // (zero-cost fast path for the common case).
-        let do_loop_interp = !self.loop_attribs.is_empty();
-        let mut loop_snap: SmallVec<[(LoopKey, LoopKey, bool); 4]> = SmallVec::new();
-        if do_loop_interp {
-            let mut it = self.radial_loops(edge);
-            while let Some(l) = it.next(self) {
-                let lref = self.loops.get(l);
-                let l_next = lref.face_loop_links.next;
-                let is_at_near = lref.vertex == near_vertex;
-                loop_snap.push((l, l_next, is_at_near));
-            }
-        }
-
         let (v_new, e_new) = self.euler_split_edge_make_vert(near_vertex, edge);
         self.set_vertex_position(v_new, lerp_one_term(p_near, p_far, fac));
 
-        // v_new takes the vertex-pair blend of near/far at `fac`; e_new copies
-        // the split edge's data.
-        self.interpolate_vertex_pair(v_new, near_vertex, far, fac);
-        self.edge_attribs
-            .copy_into(e_new.as_usize(), edge.as_usize());
-
-        // Post-SEMV loop interp. SEMV inserts a new loop at v_new between
-        // each snapshotted `l` and its `l_next`. The new loop is reachable
-        // as `l.face_loop_links.next` after SEMV runs. When `l` sits at
-        // near_vertex, the new loop is `fac` of the way from `l` toward
-        // `l_next`, so weights are (1-fac, l), (fac, l_next). When `l` sits
-        // at far, the weights reverse.
-        if do_loop_interp {
-            for (l, l_next, is_at_near) in loop_snap {
-                let l_new = self.loops.get(l).face_loop_links.next;
-                let (w_l, w_next) = if is_at_near {
+        // The raw split has already copied every layer, the vertex's from
+        // `near_vertex`, which is all a vertex at `fac <= 0` takes. What follows
+        // writes over the copy in the layers that interpolate, and in every
+        // vertex layer at `fac >= 1`.
+        if fac > 0.0 || fac.is_nan() {
+            self.interpolate_vertex_pair(v_new, near_vertex, far, fac);
+        }
+        if !self.loop_attribs.is_empty() {
+            // Each face's run along the old edge has one loop on `edge` now:
+            // the new loop, or the one before it.
+            let mut it = self.radial_loops(edge);
+            while let Some(l) = it.next(self) {
+                let l_new = if self.loops.get(l).vertex == v_new {
+                    l
+                } else {
+                    self.loops.get(l).face_loop_links.next
+                };
+                let DoubleLinks {
+                    next: l_after,
+                    prev: l_before,
+                } = self.loops.get(l_new).face_loop_links;
+                let (w_before, w_after) = if self.loops.get(l_before).vertex == near_vertex {
                     (1.0 - fac, fac)
                 } else {
                     (fac, 1.0 - fac)
                 };
-                let src = [(w_l, l.as_usize()), (w_next, l_next.as_usize())];
-                self.loop_attribs.interpolate_into(l_new.as_usize(), &src);
+                let sources = [
+                    (w_before, l_before.as_usize()),
+                    (w_after, l_after.as_usize()),
+                ];
+                self.loop_attribs
+                    .interpolate_into(l_new.as_usize(), &sources);
             }
         }
 
@@ -105,6 +100,7 @@ impl LoopMesh {
 
 #[cfg(test)]
 mod tests {
+    use crate::loopmesh::test_support::{unblended_values, OpposedTriangles, UnblendedLayers};
     use crate::loopmesh::*;
     use glam::Vec3;
 
@@ -114,15 +110,13 @@ mod tests {
     struct Split {
         vertex_row: Vec<(u32, f32)>,
         mask: f32,
-        label: Option<String>,
         corner_row: Vec<(u32, f32)>,
     }
 
     /// Split a triangle's `v0 -> v1` edge at `factor`, `v0` near. Both
     /// endpoints' deform rows hold a member at zero, the far endpoint's dense
     /// `mask` is infinite, and the corners at the endpoints carry rows in an
-    /// ordinary loop family. A string `label`, which no blend writes, names
-    /// each endpoint.
+    /// ordinary loop family.
     fn split_at(factor: f32) -> Split {
         let mut mesh = LoopMesh::new();
         let v0 = mesh.create_vertex(Vec3::ZERO);
@@ -142,16 +136,6 @@ mod tests {
         let corners = mesh
             .register_loop_sparse_family(SparseFamilyDesc::summing("corners"))
             .unwrap();
-        let label = mesh
-            .register_vertex_attribute(ElementAttributeDesc::string("label"))
-            .unwrap();
-        for (vertex, name) in [(v0, "near"), (v1, "far")] {
-            assert!(mesh.vertex_attribs_mut().set_string(
-                label,
-                vertex.as_usize(),
-                Some(name.to_string())
-            ));
-        }
         for (vertex, row, mask_value) in [(v0, NEAR_ROW, 0.25), (v1, FAR_ROW, f32::INFINITY)] {
             for (index, value) in row {
                 let member = SparseMember::new(deform, index);
@@ -192,10 +176,6 @@ mod tests {
                 .vertex_attribs()
                 .get_f32(mask, v_new.as_usize())
                 .unwrap(),
-            label: mesh
-                .vertex_attribs()
-                .get_string(label, v_new.as_usize())
-                .map(str::to_string),
             corner_row: mesh
                 .loop_attribs()
                 .sparse_row(corners, new_corner.as_usize())
@@ -219,15 +199,189 @@ mod tests {
 
         let split = split_at(0.5);
         assert_eq!(split.vertex_row, [(1, 0.25), (3, 0.375)]);
+        assert!(split_at(f32::NAN).mask.is_nan());
     }
 
-    /// A layer no blend writes shows the ends copy outright: a blend at
-    /// weights `(1, 0)` would leave the minted default.
+    /// `RADIAL_EDGE_STRUCTURE.md` §10.1, vertex: the copy comes from the end the
+    /// factor is measured from, and from the far end only at `factor >= 1`.
     #[test]
-    fn edge_split_copies_unblended_vertex_layers_only_at_the_ends() {
-        assert_eq!(split_at(0.0).label.as_deref(), Some("near"));
-        assert_eq!(split_at(1.0).label.as_deref(), Some("far"));
-        assert_eq!(split_at(0.5).label, None);
+    fn edge_split_copies_unblended_vertex_layers_from_the_end_it_measures_from() {
+        for near_is_start in [true, false] {
+            for factor in [-0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.5] {
+                let mut fixture = OpposedTriangles::new();
+                let (near, near_id, far_id) = if near_is_start {
+                    (
+                        fixture.start,
+                        OpposedTriangles::START_ID,
+                        OpposedTriangles::END_ID,
+                    )
+                } else {
+                    (
+                        fixture.end,
+                        OpposedTriangles::END_ID,
+                        OpposedTriangles::START_ID,
+                    )
+                };
+                let (v_new, _) = fixture.mesh.edge_split(fixture.edge, near, factor);
+                let expected = if factor < 1.0 { near_id } else { far_id };
+                assert_eq!(
+                    fixture.vertex_values(v_new),
+                    unblended_values(expected),
+                    "factor {factor}, near is start: {near_is_start}"
+                );
+            }
+        }
+    }
+
+    /// `RADIAL_EDGE_STRUCTURE.md` §10.1, corner: each new corner copies the one
+    /// before it in its own face, whatever the factor and the named end.
+    #[test]
+    fn edge_split_copies_unblended_corner_layers_from_the_corner_before() {
+        for near_is_start in [true, false] {
+            for factor in [0.0, 0.25, 0.75, 1.0] {
+                let mut fixture = OpposedTriangles::new();
+                let near = if near_is_start {
+                    fixture.start
+                } else {
+                    fixture.end
+                };
+                let (v_new, _) = fixture.mesh.edge_split(fixture.edge, near, factor);
+                assert_eq!(
+                    fixture.corner_values(v_new),
+                    OpposedTriangles::RUN_START_IDS.map(unblended_values),
+                    "factor {factor}, near is start: {near_is_start}"
+                );
+            }
+        }
+    }
+
+    /// Each run a face makes along the split edge gains its own corner, copied
+    /// and blended from that run's two corners. A face can run along the edge
+    /// twice, with other corners between the runs or none, and any number of
+    /// faces can share the edge.
+    #[test]
+    fn edge_split_gives_every_run_along_the_edge_its_own_corner() {
+        const FACTOR: f32 = 0.25;
+        // Vertices 0 and 1 are the edge's ends. A corner's id is its position
+        // over all the cycles, and its blended value the square of that.
+        let cases: [(&str, &[&[usize]], usize); 3] = [
+            ("three faces", &[&[0, 1, 2], &[1, 0, 3], &[0, 1, 4]], 3),
+            ("one face twice", &[&[0, 2, 3, 0, 1, 4, 5, 1]], 2),
+            ("one face there and back", &[&[0, 1, 0, 2, 3]], 2),
+        ];
+        for (name, cycles, run_count) in cases {
+            for near_index in [0, 1] {
+                let mut mesh = LoopMesh::new();
+                let verts: Vec<VertexKey> = (0..6u8)
+                    .map(|i| mesh.create_vertex(Vec3::new(f32::from(i), f32::from(i * i), 0.0)))
+                    .collect();
+                let edge = mesh.create_edge([verts[0], verts[1]], EdgeCreateFlags::NONE);
+                let faces: Vec<FaceKey> = cycles
+                    .iter()
+                    .map(|cycle| {
+                        let cycle: Vec<VertexKey> = cycle.iter().map(|&i| verts[i]).collect();
+                        mesh.face_create_verts(&cycle, FaceCreateFlags::NONE)
+                    })
+                    .collect();
+                let layers = UnblendedLayers::register(|desc| mesh.register_loop_attribute(desc));
+                let mask = mesh
+                    .register_loop_attribute(ElementAttributeDesc::numeric("mask", AttrType::F32))
+                    .unwrap();
+                let corners: Vec<LoopKey> = faces
+                    .iter()
+                    .flat_map(|&face| mesh.iter_face_loops(face).collect::<Vec<_>>())
+                    .collect();
+                let square = |id: u8| f32::from(id) * f32::from(id);
+                for (&corner, id) in corners.iter().zip(1..) {
+                    layers.write(&mut mesh.loop_attribs, corner.as_usize(), id);
+                    mesh.loop_attribs
+                        .set_f32(mask, corner.as_usize(), square(id));
+                }
+                let id_of = |corner: LoopKey| {
+                    let position = corners.iter().position(|&other| other == corner);
+                    position.unwrap() as u8 + 1
+                };
+                let near = verts[near_index];
+                let runs: Vec<(LoopKey, LoopKey)> = corners
+                    .iter()
+                    .filter(|&&corner| mesh.loop_edge(corner) == edge)
+                    .map(|&corner| (corner, mesh.loop_next(corner)))
+                    .collect();
+                assert_eq!(runs.len(), run_count, "{name}");
+
+                let (v_new, _) = mesh.edge_split(edge, near, FACTOR);
+                mesh.validate_topology();
+
+                for (before, after) in runs {
+                    let added = mesh.loop_next(before);
+                    assert_eq!(mesh.loop_vertex(added), v_new, "{name}");
+                    assert_eq!(mesh.loop_next(added), after, "{name}");
+                    assert_eq!(
+                        layers.read(&mesh.loop_attribs, added.as_usize()),
+                        unblended_values(id_of(before)),
+                        "{name}, near {near_index}"
+                    );
+                    let (at_near, at_far) = if mesh.loop_vertex(before) == near {
+                        (before, after)
+                    } else {
+                        (after, before)
+                    };
+                    assert_eq!(
+                        mesh.loop_attribs.get_f32(mask, added.as_usize()),
+                        Some(0.75 * square(id_of(at_near)) + 0.25 * square(id_of(at_far))),
+                        "{name}, near {near_index}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The blend writes over the whole of the raw split's copy: none of the near
+    /// row's members survive in a sparse row for having been copied first, and
+    /// each face's corner blends its own two sources the right way round.
+    #[test]
+    fn edge_split_blend_leaves_nothing_of_the_copy() {
+        let mut fixture = OpposedTriangles::new();
+        let (start, end) = (fixture.start, fixture.end);
+        let mesh = &mut fixture.mesh;
+        let deform = mesh
+            .register_vertex_sparse_family(SparseFamilyDesc::deform())
+            .unwrap();
+        // Six entries, so the copied row spills out of its inline storage.
+        for index in 0..6 {
+            let value = if index == 5 { 0.5 } else { 0.0 };
+            let member = SparseMember::new(deform, index);
+            assert!(mesh
+                .vertex_attribs_mut()
+                .set_sparse(member, start.as_usize(), value));
+        }
+        let mask = mesh
+            .register_loop_attribute(ElementAttributeDesc::numeric("mask", AttrType::F32))
+            .unwrap();
+        for (vertex, values) in [(start, [0.0, 8.0]), (end, [4.0, 16.0])] {
+            for (corner, value) in fixture.corners_at(vertex).into_iter().zip(values) {
+                assert!(fixture
+                    .mesh
+                    .loop_attribs_mut()
+                    .set_f32(mask, corner.as_usize(), value));
+            }
+        }
+
+        let (v_new, _) = fixture.mesh.edge_split(fixture.edge, start, 0.25);
+
+        assert_eq!(
+            fixture
+                .mesh
+                .vertex_attribs()
+                .sparse_row(deform, v_new.as_usize()),
+            [(5, 0.375)]
+        );
+        assert_eq!(
+            fixture
+                .corners_at(v_new)
+                .map(|corner| fixture.mesh.loop_attribs().get_f32(mask, corner.as_usize())),
+            [Some(1.0), Some(10.0)]
+        );
     }
 
     #[test]

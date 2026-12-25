@@ -124,9 +124,11 @@ impl LoopMesh {
                 // §3.3 / §7: split at `t = 1.0` from the far endpoint — i.e.
                 // coincident with the mixed/selection vert `v`. In `edge_split`
                 // terms `v` is the near vertex and `fac = 0.0` places the new
-                // vert on top of it; the same `fac` drives the §7 degenerate
-                // two-source CD blend, so the rail vert inherits `v`'s per-vert
-                // customdata and the new corner loops inherit `v`'s loop CD.
+                // vert on top of it, so the rail vert copies all of `v`'s
+                // per-vert customdata. Each new corner blends to its own face's
+                // corner at `v`, but in a layer that does not interpolate it
+                // copies the corner before it, which is the one at the far
+                // endpoint in a face that runs toward `v`.
                 let (v_new, _e_new) = self.edge_split(edge, v, 0.0);
                 self.vert_op_flag_set(new_verts, v_new, BIT_NEW_VERT);
             }

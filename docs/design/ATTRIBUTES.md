@@ -54,7 +54,9 @@ Out of scope:
    only the destination has gets its default, and a layer only the source has is dropped.
 7. **Vertex-pair blend at the ends.** The two-vertex blend used by edge split and the bridge-loops
    merge copies the first vertex at factor `t <= 0` and the second at `t >= 1`, and blends only
-   strictly between them (§10.4.2).
+   strictly between them (§10.4.2). Edge split blends over a copy: the raw split copies every layer,
+   so a layer that does not interpolate keeps the copy
+   (`bmesh-guides/RADIAL_EDGE_STRUCTURE.md` §10.1).
 8. **Sparse families.** A domain can hold sparse families. Each has a name, a value type and an
    interpolation policy, and holds members, each of which is an attribute in its own right. An
    element stores entries only for the members it holds.
@@ -122,14 +124,25 @@ The mean-value resample (§10.1) turns a query point into a weight vector, inclu
 and on-edge cases, and then blends with it, so a sparse family is blended even on a corner. That
 satisfies requirement 13.
 
-Edge split's new vertex and the bridge-loops merge both go through one vertex-pair helper,
+The raw edge split, `euler_split_edge_make_vert`, copies every layer with `copy_into`: the new
+vertex from the tail it is given, the new edge from the split edge, and each new corner from the
+corner before it in its own face. `edge_split` then blends over the copy on the vertex and the
+corners, and `interpolate_into` skips the `NoInterp` layers, so those keep the copy at every factor.
+The one exception is the vertex at `t >= 1`, which takes all of the far vertex's layers. The rule
+follows the layer's policy, not its type, so a layer set to `NoInterp` through `with_interp` is
+copied too. That case is loopmesh's own ruling: BMesh has no such setting.
+
+Edge split's new vertex and the bridge-loops merge share one vertex-pair helper,
 `LoopMesh::interpolate_vertex_pair` (requirement 7). It copies the near vertex's whole vertex
 block at `t <= 0` and the far vertex's at `t >= 1`, and blends only strictly between; a copy onto
-the vertex itself does nothing. Edge split's new corners still blend at every factor. The copy
-and the blend differ for a dense layer only when a value is non-finite, when a value is `-0.0`
-(a `Linear` blend at weights `(1, 0)` gives `+0.0`, the copy keeps `-0.0`), or when the layer is
-one a blend leaves untouched (`NoInterp`), which the copy writes. For a sparse family the copy keeps
-zero entries that a blend drops.
+the vertex itself does nothing. Edge split skips the helper at `t <= 0`, where the raw split has
+already made that copy. The merge creates no vertex, so strictly between the ends a `NoInterp`
+layer keeps the surviving vertex's own value. Edge split's new corners blend at every factor.
+
+The copy and the blend differ for a dense layer only when a value is non-finite, when a value is
+`-0.0` (a `Linear` blend at weights `(1, 0)` gives `+0.0`, the copy keeps `-0.0`), or when the layer
+is `NoInterp`, which only the copy writes. For a sparse family the copy keeps zero entries that a
+blend drops.
 
 ### Sparse families
 

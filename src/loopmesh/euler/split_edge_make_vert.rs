@@ -10,6 +10,11 @@ impl LoopMesh {
     /// - `new_edge` connects `new_vertex` and `tail_vertex`
     /// - every face that referenced `edge` gains an extra loop at `new_vertex`,
     ///   correctly distributed across `edge` and `new_edge`
+    ///
+    /// Every attribute layer is copied, none blended
+    /// (`bmesh-guides/RADIAL_EDGE_STRUCTURE.md` §10.1): the vertex from
+    /// `tail_vertex`, the new edge from `edge`, and each new loop from the loop
+    /// before it in its face.
     pub fn euler_split_edge_make_vert(
         &mut self,
         tail_vertex: VertexKey,
@@ -29,6 +34,8 @@ impl LoopMesh {
 
         // 1) Create the new vertex. Its disk is empty.
         let v_new = self.create_vertex(tv_pos);
+        self.vertex_attribs
+            .copy_into(v_new.as_usize(), tail_vertex.as_usize());
 
         // 2) Migrate `edge`'s endpoint from tail_vertex to v_new *before* the
         //    fresh half exists, so the retained half reaches the still-empty
@@ -51,6 +58,8 @@ impl LoopMesh {
         //    both endpoints' disks; in v_new's it joins an already-anchored
         //    cycle, so it does not displace the anchor.
         let e_new = self.create_edge([tail_vertex, v_new], EdgeCreateFlags::NONE);
+        self.edge_attribs
+            .copy_into(e_new.as_usize(), edge.as_usize());
 
         // 4) Split the radial cycle, walking it in §6.2 order — forward from
         //    the edge's radial entry (§8.1 step 4). The walk order is the order
@@ -85,6 +94,7 @@ impl LoopMesh {
             // New loop sits at v_new, spliced between l and l_next:
             //     ... <-> l <-> l_new <-> l_next <-> ...
             let l_new = self.create_loop(v_new, l_face);
+            self.loop_attribs.copy_into(l_new.as_usize(), l.as_usize());
             self.loops.get_mut(l_new).face_loop_links.prev = l;
             self.loops.get_mut(l_new).face_loop_links.next = l_next;
             self.loops.get_mut(l).face_loop_links.next = l_new;
@@ -117,7 +127,9 @@ impl LoopMesh {
 mod tests {
     use glam::Vec3;
 
-    use crate::loopmesh::test_support::create_face_from_verts;
+    use crate::loopmesh::test_support::{
+        create_face_from_verts, unblended_values, OpposedTriangles,
+    };
     use crate::loopmesh::*;
 
     /// Sanity test for euler_split_edge_make_vert against a quad face.
@@ -322,5 +334,74 @@ mod tests {
         assert_eq!(mesh.vertex_count(), 6);
         assert_eq!(mesh.edge_count(), 6);
         assert_eq!(mesh.face_len(face), 6);
+    }
+
+    /// `RADIAL_EDGE_STRUCTURE.md` §10.1, the raw split: the vertex copies the
+    /// tail, each corner the one before it in its own face, and the edge the
+    /// split edge. A layer that interpolates is copied like the others.
+    #[test]
+    fn semv_copies_every_layer_and_blends_none() {
+        for split_from_start in [true, false] {
+            let mut fixture = OpposedTriangles::new();
+            let (start, end, edge) = (fixture.start, fixture.end, fixture.edge);
+            let mesh = &mut fixture.mesh;
+            let mask = mesh
+                .register_vertex_attribute(ElementAttributeDesc::numeric("mask", AttrType::F32))
+                .unwrap();
+            let deform = mesh
+                .register_vertex_sparse_family(SparseFamilyDesc::deform())
+                .unwrap();
+            let blended_corner = mesh
+                .register_loop_attribute(ElementAttributeDesc::numeric("mask", AttrType::F32))
+                .unwrap();
+            for (vertex, value) in [(start, 0.25), (end, 0.75)] {
+                let slot = vertex.as_usize();
+                let attribs = mesh.vertex_attribs_mut();
+                assert!(attribs.set_f32(mask, slot, value));
+                assert!(attribs.set_sparse(SparseMember::new(deform, 0), slot, 0.0));
+                assert!(attribs.set_sparse(SparseMember::new(deform, 1), slot, value));
+            }
+            let run_starts = [fixture.corners_at(start)[0], fixture.corners_at(end)[1]];
+            for (corner, value) in run_starts.into_iter().zip([0.125, 0.875]) {
+                assert!(fixture.mesh.loop_attribs_mut().set_f32(
+                    blended_corner,
+                    corner.as_usize(),
+                    value
+                ));
+            }
+
+            let (tail, tail_id, tail_mask) = if split_from_start {
+                (start, OpposedTriangles::START_ID, 0.25)
+            } else {
+                (end, OpposedTriangles::END_ID, 0.75)
+            };
+            let (v_new, e_new) = fixture.mesh.euler_split_edge_make_vert(tail, edge);
+
+            assert_eq!(fixture.vertex_values(v_new), unblended_values(tail_id));
+            assert_eq!(
+                fixture.corner_values(v_new),
+                OpposedTriangles::RUN_START_IDS.map(unblended_values)
+            );
+            for half in [edge, e_new] {
+                assert_eq!(
+                    fixture.edge_values(half),
+                    unblended_values(OpposedTriangles::EDGE_ID)
+                );
+            }
+
+            let attribs = fixture.mesh.vertex_attribs();
+            assert_eq!(attribs.get_f32(mask, v_new.as_usize()), Some(tail_mask));
+            assert_eq!(
+                attribs.sparse_row(deform, v_new.as_usize()),
+                [(0, 0.0), (1, tail_mask)]
+            );
+            assert_eq!(
+                fixture.corners_at(v_new).map(|corner| fixture
+                    .mesh
+                    .loop_attribs()
+                    .get_f32(blended_corner, corner.as_usize())),
+                [Some(0.125), Some(0.875)]
+            );
+        }
     }
 }
