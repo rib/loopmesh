@@ -15,8 +15,8 @@ pub struct DissolveFacesOptions {
     pub use_verts: bool,
 }
 
-/// Output of [`LoopMesh::dissolve_faces`]. One entry per successful
-/// per-region merge — the surviving merged face. Failed regions and
+/// Output of [`LoopMesh::dissolve_faces`]: the face each merged region ended
+/// on, listed once however many regions ended on it. Failed regions and
 /// singletons contribute nothing.
 ///
 /// Conceptually parallels the `region.out` slot described in
@@ -26,6 +26,15 @@ pub struct DissolveFacesResult {
     pub region: Vec<FaceKey>,
 }
 
+// The bits of the operator's face op-flag layer.
+const INPUT: u8 = 0;
+const VISITED: u8 = 1;
+/// A face of a region of two or more, which the §5 mop-up deletes if its join
+/// leaves it alive.
+const SURVIVOR: u8 = 2;
+/// A face some region ended on.
+const REPORTED: u8 = 3;
+
 impl LoopMesh {
     /// Merge each manifoldly-connected region of `faces` into a single face.
     ///
@@ -34,9 +43,9 @@ impl LoopMesh {
     ///
     /// 1. Tag every input face (§3 walker face-mask).
     /// 2. From each unvisited input face, walk breadth-first across edges
-    ///    with exactly two tagged faces on their radial cycle (§3.2, §3.3).
-    ///    Singleton regions are skipped per §3.1.
-    /// 3. For each region of size ≥ 2, merge via the many-input
+    ///    that tagged faces use exactly twice (§3.2, §3.3). Singleton regions
+    ///    are skipped per §3.1.
+    /// 3. Once every region is found, merge each in turn via the many-input
     ///    `faces_join` primitive (§4). The primitive kills the interior
     ///    shared edges and any vertex whose every incident edge was
     ///    interior (§4.1 steps 2 + 4).
@@ -83,45 +92,45 @@ impl LoopMesh {
 
         let mut result = DissolveFacesResult::default();
         if !faces.is_empty() {
-            // §3 — face mark = "this face is in the input set". The walker
-            // crosses an edge iff exactly two faces on its radial cycle
-            // carry this mark.
-            let in_input = self.push_face_op_flag_layer();
+            let marks = self.push_face_op_flag_layer();
             for &f in faces {
-                self.face_op_flag_set(in_input, f, 0);
+                self.face_op_flag_set(marks, f, INPUT);
             }
-            // Independent "already visited" bit so that a single walker
-            // step never re-seeds a face already pulled into another
-            // region's BFS.
-            let visited = self.push_face_op_flag_layer();
-            // §5 — the survivor mark. Set on every face of every region that
-            // is actually opened (size ≥ 2; singletons never enter a region
-            // and so are never marked, per §3.1's no-op guarantee), then
-            // cleared on the union of each successful merge and on every input
-            // face of a failed one.
-            let orig = self.push_face_op_flag_layer();
-            let mut has_survivors = false;
 
-            // Stable input-iteration order — the §11 customdata identity
-            // rule ("first face in walker-emit order wins") depends on it.
+            // The regions of two or more faces, end to end. They are all found
+            // before the first join, which takes input faces off edges a later
+            // walk would count (§3).
+            let mut region_faces: SmallVec<[FaceKey; 8]> = SmallVec::with_capacity(faces.len());
+            let mut region_ends: SmallVec<[usize; 8]> = SmallVec::new();
             for &seed in faces {
-                if self.face_op_flag_test(visited, seed, 0) {
+                if self.face_op_flag_test(marks, seed, VISITED) {
                     continue;
                 }
-                let region = self.dissolve_faces_walk_region(seed, in_input, visited);
-                if region.len() < 2 {
-                    // §3.1 — singletons are skipped silently.
+                let start = region_faces.len();
+                self.dissolve_faces_walk_region(seed, marks, &mut region_faces);
+                if region_faces.len() - start < 2 {
+                    region_faces.truncate(start);
                     continue;
                 }
-                for &face in &region {
-                    self.face_op_flag_set(orig, face, 0);
+                for &face in &region_faces[start..] {
+                    self.face_op_flag_set(marks, face, SURVIVOR);
                 }
+                region_ends.push(region_faces.len());
+            }
+
+            // No join deletes a face of another region, so the listed keys stay
+            // valid until their own region is joined (§3).
+            let mut has_survivors = false;
+            let mut start = 0;
+            for end in region_ends {
+                let region = &region_faces[start..end];
+                start = end;
 
                 // §4 — the many-input merge primitive does the rest, in its §4.2
                 // report-the-double calling form: it hands back both faces and
                 // this operator settles the overlap.
                 let face_count_before = self.face_count();
-                match self.faces_join_report_double(&region) {
+                match self.faces_join_report_double(region) {
                     Some(outcome) => {
                         // §4.2 — the operator's half of the double: kill the fresh
                         // union, adopt the pre-existing face, report *that* one.
@@ -133,27 +142,17 @@ impl LoopMesh {
                             None => (outcome.union, 0),
                         };
 
-                        // §5 — the mark comes off the region's *result*, whichever
-                        // face that turned out to be. On the double path that is
-                        // the adopted pre-existing face, which may itself be a
-                        // still-marked §4.1.4 survivor of an earlier region: once
-                        // it is this region's merge result it is a live output, and
-                        // the mop-up must spare it. (On the plain path the mint
-                        // carries no mark anyway — a recycled slot's op flags are
-                        // zeroed at creation — so the clear is a guard there.)
-                        self.face_op_flag_clear(orig, surviving, 0);
-                        result.region.push(surviving);
+                        // §5 — the mop-up must spare the region's result.
+                        self.face_op_flag_clear(marks, surviving, SURVIVOR);
+                        if !self.face_op_flag_test(marks, surviving, REPORTED) {
+                            self.face_op_flag_set(marks, surviving, REPORTED);
+                            result.region.push(surviving);
+                        }
 
-                        // §5's survivor detector. The expectation is the naive
-                        // "`n` faces in, one union out" (−(n − 1)), less one more
-                        // for a double (whose union we just killed). The join only
-                        // ever *adds* the union and *removes* input faces of this
-                        // region, so an overshoot means it left survivors standing
-                        // (§4.1.4) and the mop-up has work to do. Subtracting the
-                        // double from the *expectation* — rather than reading it
-                        // as a survivor's opposite — is what keeps the detector
-                        // exact: it fires on one survivor whether or not the region
-                        // also doubled.
+                        // §5's survivor detector. The join adds the union and
+                        // removes only input faces of this region, so more faces
+                        // than "`n` in, one out", less one for a double, means it
+                        // left survivors (§4.1.4).
                         let expected_face_count = face_count_before - (region.len() - 1) - doubles;
                         if self.face_count() > expected_face_count {
                             has_survivors = true;
@@ -163,8 +162,8 @@ impl LoopMesh {
                         // Failed merges (§4.3) leave the region's input faces
                         // intact — unmark them so the mop-up spares them — and
                         // contribute nothing to `region.out`.
-                        for &face in &region {
-                            self.face_op_flag_clear(orig, face, 0);
+                        for &face in region {
+                            self.face_op_flag_clear(marks, face, SURVIVOR);
                         }
                     }
                 }
@@ -177,12 +176,10 @@ impl LoopMesh {
             // killing the survivor early would shorten the chord's radial and
             // flip it from keep-alive to killable for region B.
             if has_survivors {
-                self.dissolve_faces_kill_marked_survivors(orig);
+                self.dissolve_faces_kill_marked_survivors(marks);
             }
 
-            self.pop_face_op_flag_layer(orig);
-            self.pop_face_op_flag_layer(visited);
-            self.pop_face_op_flag_layer(in_input);
+            self.pop_face_op_flag_layer(marks);
         }
 
         // §6.1 sub-phase 1 — collapse every surviving marked vert that is
@@ -221,7 +218,7 @@ impl LoopMesh {
         let mut survivors: SmallVec<[FaceKey; 4]> = SmallVec::new();
         let mut iter = MeshFaces::default();
         while let Some(face) = iter.next(self) {
-            if self.face_op_flag_test(marked, face, 0) {
+            if self.face_op_flag_test(marked, face, SURVIVOR) {
                 survivors.push(face);
             }
         }
@@ -270,27 +267,26 @@ impl LoopMesh {
         }
     }
 
-    /// List the region rooted at `seed` breadth-first, each face visiting its
-    /// edges from its loop head (§3.2). An edge is crossed when exactly two of
-    /// the faces on it carry the `in_input` mark, however many others sit there
-    /// (§3.3). Each listed face is stamped with `visited` so the caller's outer
-    /// loop does not re-seed it.
+    /// Append the region rooted at `seed` to `region_faces` breadth-first, each
+    /// face visiting its edges from its loop head (§3.2). An edge is crossed when
+    /// faces marked `INPUT` use it exactly twice, however many others sit there
+    /// (§3.3). Each listed face is stamped `VISITED` so the caller does not
+    /// re-seed it.
     ///
     /// The order is observable: the join takes the union's face data from the
     /// first face, and its loop head and winding from the first boundary edge met.
     fn dissolve_faces_walk_region(
         &mut self,
         seed: FaceKey,
-        in_input: crate::op_flags::FaceOpFlagLayer,
-        visited: crate::op_flags::FaceOpFlagLayer,
-    ) -> SmallVec<[FaceKey; 8]> {
-        let mut region: SmallVec<[FaceKey; 8]> = SmallVec::new();
-        region.push(seed);
-        self.face_op_flag_set(visited, seed, 0);
-
+        marks: crate::op_flags::FaceOpFlagLayer,
+        region_faces: &mut SmallVec<[FaceKey; 8]>,
+    ) {
         // The list is its own queue: faces before the cursor have been expanded.
-        let mut cursor = 0;
-        while let Some(&face) = region.get(cursor) {
+        let mut cursor = region_faces.len();
+        region_faces.push(seed);
+        self.face_op_flag_set(marks, seed, VISITED);
+
+        while let Some(&face) = region_faces.get(cursor) {
             cursor += 1;
 
             let mut face_loops = FaceLoops::new(self, face);
@@ -300,37 +296,32 @@ impl LoopMesh {
                     continue;
                 }
 
-                // §3.3 crossability predicate: an edge is crossable iff
-                // *exactly two* of its radial faces are in the input set.
-                // The total radial length may be >2 (non-manifold spine
-                // with one or more out-of-input faces on it); what gates
-                // the cross is the input-set count, not the radial count.
-                let mut input_face_count = 0usize;
+                // §3.3 counts uses, so a face that runs along the edge twice
+                // counts twice.
+                let mut input_use_count = 0usize;
                 let mut neighbour: Option<FaceKey> = None;
                 let mut radial = self.radial_loops(edge);
                 while let Some(rloop) = radial.next(self) {
                     let rface = self.loops.get(rloop).face;
-                    if !self.face_op_flag_test(in_input, rface, 0) {
+                    if !self.face_op_flag_test(marks, rface, INPUT) {
                         continue;
                     }
-                    input_face_count += 1;
+                    input_use_count += 1;
                     if rface != face && neighbour.is_none() {
                         neighbour = Some(rface);
                     }
                 }
-                if input_face_count != 2 {
+                if input_use_count != 2 {
                     continue;
                 }
                 let Some(neighbour) = neighbour else { continue };
-                if self.face_op_flag_test(visited, neighbour, 0) {
+                if self.face_op_flag_test(marks, neighbour, VISITED) {
                     continue;
                 }
-                self.face_op_flag_set(visited, neighbour, 0);
-                region.push(neighbour);
+                self.face_op_flag_set(marks, neighbour, VISITED);
+                region_faces.push(neighbour);
             }
         }
-
-        region
     }
 }
 
@@ -414,13 +405,13 @@ mod tests {
     fn dissolve_faces_region_is_listed_breadth_first() {
         let mut mesh = LoopMesh::new();
         let (_verts, faces) = build_grid_3x3(&mut mesh);
-        let in_input = mesh.push_face_op_flag_layer();
+        let marks = mesh.push_face_op_flag_layer();
         for &face in &faces {
-            mesh.face_op_flag_set(in_input, face, 0);
+            mesh.face_op_flag_set(marks, face, super::INPUT);
         }
-        let visited = mesh.push_face_op_flag_layer();
 
-        let region = mesh.dissolve_faces_walk_region(faces[4], in_input, visited);
+        let mut region = smallvec::SmallVec::new();
+        mesh.dissolve_faces_walk_region(faces[4], marks, &mut region);
 
         let listed: Vec<usize> = region
             .iter()
@@ -865,7 +856,7 @@ mod tests {
     /// survives with its radial cycle shortened from 3 to 1.
     ///
     /// Contrast the §3.3 walker-crossability path (here) with the
-    /// §4.3 `BM_faces_join` `rlen > 2` reject (covered by the
+    /// join's over-shared edge reject, §4.3 (covered by the
     /// all-three input scaffold) — same fixture, different code path.
     #[test]
     fn dissolve_faces_non_manifold_edge_splits_two_of_three_input() {
@@ -1149,6 +1140,83 @@ mod tests {
         assert_eq!(mesh.vertex_count(), v0_count, "mesh unchanged");
         assert_eq!(mesh.edge_count(), e0_count, "mesh unchanged");
         assert_eq!(mesh.face_count(), f0_count, "mesh unchanged");
+        mesh.validate_topology();
+    }
+
+    fn add_vertices(mesh: &mut LoopMesh, coords: &[(f32, f32, f32)]) -> Vec<VertexKey> {
+        coords
+            .iter()
+            .map(|&(x, y, z)| mesh.create_vertex(Vec3::new(x, y, z)))
+            .collect()
+    }
+
+    /// §3: three quad pages on a spine, with a flap on page 0's outer edge. Only
+    /// page 0 and the flap merge. A walk made after that join would find two
+    /// input faces on the spine and merge pages 1 and 2 as well.
+    #[test]
+    fn dissolve_faces_finds_every_region_before_the_first_join() {
+        let mut mesh = LoopMesh::new();
+        let v = add_vertices(
+            &mut mesh,
+            &[
+                (0.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (1.0, 1.0, 0.0),
+                (1.0, 0.0, 0.0),
+                (-1.0, 1.0, 1.0),
+                (-1.0, 0.0, 1.0),
+                (-1.0, 1.0, -1.0),
+                (-1.0, 0.0, -1.0),
+                (2.0, 1.0, 0.0),
+                (2.0, 0.0, 0.0),
+            ],
+        );
+        let faces = [[0, 1, 2, 3], [0, 1, 4, 5], [0, 1, 6, 7], [3, 2, 8, 9]]
+            .map(|ring| mesh.face_create_verts(&ring.map(|i| v[i]), FaceCreateFlags::NONE));
+
+        let result = mesh.dissolve_faces(&faces, DissolveFacesOptions::default());
+
+        assert_eq!(mesh.face_count(), 3, "the merged pair, page 1 and page 2");
+        assert_eq!(result.region.len(), 1);
+        assert_eq!(mesh.face_vert_keys(result.region[0]).len(), 6);
+        mesh.validate_topology();
+    }
+
+    /// §1, §3: three regions tile one square, split by either diagonal or by a
+    /// centre vertex. The later two adopt the first one's union, which is
+    /// reported once.
+    #[test]
+    fn dissolve_faces_reports_a_face_once_when_several_regions_end_on_it() {
+        let mut mesh = LoopMesh::new();
+        let v = add_vertices(
+            &mut mesh,
+            &[
+                (0.0, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+                (1.0, 1.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (0.5, 0.5, 1.0),
+            ],
+        );
+        let faces = [
+            [0, 1, 2],
+            [0, 2, 3],
+            [0, 1, 3],
+            [1, 2, 3],
+            [0, 1, 4],
+            [1, 2, 4],
+            [2, 3, 4],
+            [3, 0, 4],
+        ]
+        .map(|ring| mesh.face_create_verts(&ring.map(|i| v[i]), FaceCreateFlags::NONE));
+
+        let result = mesh.dissolve_faces(&faces, DissolveFacesOptions::default());
+
+        assert_eq!(
+            (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+            (4, 4, 1)
+        );
+        assert_eq!(result.region, mesh.face_keys());
         mesh.validate_topology();
     }
 
