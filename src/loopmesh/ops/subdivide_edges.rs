@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use glam::Vec3;
 use smallvec::SmallVec;
 
@@ -363,6 +365,11 @@ impl SubdivideParams {
         self.seed = seed;
         self
     }
+
+    /// Whether `smooth`, `use_sphere` or `fractal` moves verts off the chord.
+    fn displaces_verts(&self) -> bool {
+        self.use_sphere || self.smooth != 0.0 || self.fractal != 0.0
+    }
 }
 
 /// Outcome of [`LoopMesh::subdivide_edges`]. Distinguishes a real run from a
@@ -486,25 +493,15 @@ impl SubdivideGeom {
     }
 }
 
-/// The data a lattice fill's cells take from the face they replace.
-struct LatticeSource {
-    flags: ElementFlags,
-    normal: Vec3,
-    layers: SlotSnapshot,
-}
-
 /// [`SubdivideGeom`] under construction, with the op-flag layers its recorders
 /// test membership against. Every slot is a set (§1), and the same element can
-/// reach a recorder more than once — a lattice cell edge shared by two cells, a
-/// rim edge-half a cell reuses — so each insert is deduped, and in O(1): each
+/// reach a recorder more than once, so each insert is deduped, and in O(1): each
 /// slot vector has its own bit, never a shared "already recorded" bit, which
 /// would drop an element from one slot because another slot holds it.
 ///
 /// The edge layer is the recorder's own; the face bits live on the guard's face
 /// layer beside `FACE_SEEN` / `FLAT_CORNER`. Both are pushed zeroed and popped by
-/// the driver, so a later call on the same mesh starts clean, and a face slot a
-/// lattice fill recycles is zeroed on creation, so a killed face's bits never
-/// leak onto its successor.
+/// the driver, so a later call on the same mesh starts clean.
 struct GeomRecorder {
     geom: SubdivideGeom,
     edge_layer: crate::op_flags::EdgeOpFlagLayer,
@@ -575,23 +572,6 @@ impl GeomRecorder {
         insert_edge(mesh, layer, IN_GEOM_EDGES, &mut self.geom.edges, edge);
     }
 
-    /// Record one edge of a §9.5 lattice cell into `geom.out`; unless it is a
-    /// rim edge-half (captured as split in pass two) it lies strictly inside the
-    /// source face and is an inner edge too (§1 geom_inner).
-    fn record_lattice_edge(&mut self, mesh: &mut LoopMesh, edge: EdgeKey) {
-        let layer = self.edge_layer;
-        insert_edge(mesh, layer, IN_GEOM_EDGES, &mut self.geom.edges, edge);
-        if !mesh.edge_op_flag_test(layer, edge, IN_SPLIT_EDGES) {
-            insert_edge(
-                mesh,
-                layer,
-                IN_INNER_EDGES,
-                &mut self.geom.inner_edges,
-                edge,
-            );
-        }
-    }
-
     /// Record an inner vert a per-face pattern added into both `geom.out` and
     /// `geom_inner.out` (§5.4 / §5.2.2 / §9.5).
     fn record_inner_vert(&mut self, vert: VertexKey) {
@@ -604,43 +584,10 @@ impl GeomRecorder {
     /// `geom.out` — the original handle the dispatcher flagged — regardless of
     /// how many fragments the surgery produced. Non-grid patterns call this for
     /// their original face and record no fragment faces at all.
-    ///
-    /// Returns where the mark sits in `geom.out`'s face vector, for a lattice
-    /// fill to move it with [`Self::replace_resplit_face`]; `None` if the face
-    /// was already recorded.
-    fn record_resplit_face(&mut self, mesh: &mut LoopMesh, face: FaceKey) -> Option<usize> {
-        if mesh.face_op_flag_test(self.face_layer, face, IN_GEOM_FACES) {
-            return None;
-        }
-        mesh.face_op_flag_set(self.face_layer, face, IN_GEOM_FACES);
-        self.geom.faces.push(face);
-        Some(self.geom.faces.len() - 1)
-    }
-
-    /// Re-point a re-split mark from a face the surgery killed onto the fragment
-    /// that stands in for it (§9.5's lattice fills rebuild their face rather than
-    /// splitting it). The mark itself is not revoked — only its carrier moves.
-    /// `mark` is what [`Self::record_resplit_face`] returned for `dead`.
-    fn replace_resplit_face(
-        &mut self,
-        mesh: &mut LoopMesh,
-        mark: Option<usize>,
-        dead: FaceKey,
-        standin: FaceKey,
-    ) {
-        // Only a *recorded* face reaches a lattice fill, and the dispatch scan
-        // marks every face it records (§4.4), so the mark is always there to
-        // move. Its absence would mean the record / mark invariant had broken —
-        // an internal-invariant guard, not a reachable state to paper over.
-        match mark.and_then(|index| self.geom.faces.get_mut(index)) {
-            Some(slot) => {
-                debug_assert_eq!(*slot, dead, "the mark index names the killed face");
-                *slot = standin;
-                // The stand-in was minted after the kill, so its bits are zero
-                // even when it recycles the dead face's slot.
-                mesh.face_op_flag_set(self.face_layer, standin, IN_GEOM_FACES);
-            }
-            None => debug_assert!(false, "a re-split face carries its geom.out mark"),
+    fn record_resplit_face(&mut self, mesh: &mut LoopMesh, face: FaceKey) {
+        if !mesh.face_op_flag_test(self.face_layer, face, IN_GEOM_FACES) {
+            mesh.face_op_flag_set(self.face_layer, face, IN_GEOM_FACES);
+            self.geom.faces.push(face);
         }
     }
 
@@ -659,6 +606,21 @@ impl GeomRecorder {
             self.geom.faces.push(face);
         }
     }
+}
+
+/// §3 — `edges` as a set in the mesh's edge order, the order the rim is cut in.
+/// Copies only when the caller lists them in another, or lists one twice.
+fn in_mesh_order(edges: &[EdgeKey]) -> Cow<'_, [EdgeKey]> {
+    if edges
+        .windows(2)
+        .all(|pair| pair[0].as_usize() < pair[1].as_usize())
+    {
+        return Cow::Borrowed(edges);
+    }
+    let mut ordered = edges.to_vec();
+    ordered.sort_unstable_by_key(|edge| edge.as_usize());
+    ordered.dedup();
+    Cow::Owned(ordered)
 }
 
 fn insert_edge(
@@ -695,10 +657,6 @@ struct FaceRecord {
     /// splits leave it intact, and it is on the ring iff the ring is still the
     /// one the pattern was matched against.
     anchor: VertexKey,
-    /// Where the face's §1 re-split mark sits in `geom.out`'s face vector, so a
-    /// lattice fill that kills the face can move the mark in O(1). Stamped by
-    /// the driver right after the scan.
-    resplit_mark: Option<usize>,
 }
 
 impl FaceRecord {
@@ -710,7 +668,7 @@ impl FaceRecord {
 }
 
 /// §7.0.3 — what the abandonment gate needs to know about a re-derived rim,
-/// read in one walk without decomposing it into the §9.5 lattice's sides.
+/// read in one walk without decomposing it into corners and sides.
 struct RimCensus {
     corner_count: usize,
     run_count: usize,
@@ -735,8 +693,9 @@ impl LoopMesh {
     /// face touched by a cut according to how many of its edges were cut (§4):
     /// the quad patterns of §5 and the triangle patterns of §6, in the
     /// standard-subdivide configuration (`use_single_edge` + `use_grid_fill`
-    /// on, `STRAIGHT_CUT`). A shared interior edge is cut once and its midpoint
-    /// shared by both faces, so adjacent re-splits stay crack-free (§2).
+    /// on, `STRAIGHT_CUT`). `edges` is a set: its order has no effect, and an edge
+    /// listed twice is cut once (§3). A shared interior edge is cut once and its
+    /// midpoint shared by both faces, so adjacent re-splits stay crack-free (§2).
     ///
     /// `cuts == 0` is a no-op returning empty slots; `cuts >= 2` runs the
     /// multi-cut path instead — `N` evenly spaced cut verts per edge (§3.3) and
@@ -763,6 +722,7 @@ impl LoopMesh {
         if params.cuts == 0 {
             return SubdivideResult::Ran(SubdivideGeom::default());
         }
+        let edges: &[EdgeKey] = &in_mesh_order(edges);
         if params.cuts >= 2 {
             return self.subdivide_edges_multicut(edges, params);
         }
@@ -781,9 +741,9 @@ impl LoopMesh {
         // ---- Pass one: the dispatch scan (§4.4) ----
         // Match and record every face *before* any edge is cut, in mesh face
         // order, then stamp the §1 re-split mark on each, in the same order.
-        let mut records = self.dispatch_scan(cut_layer, touched, guard_layer, &params);
+        let records = self.dispatch_scan(cut_layer, touched, guard_layer, &params);
         self.pop_edge_op_flag_layer(cut_layer);
-        let mut geom = self.push_geom_recorder(guard_layer, &mut records);
+        let mut geom = self.push_geom_recorder(guard_layer, &records);
 
         // A vert op-flag layer tags the verts the operator mints: the §3 pass-two
         // midpoints (`MIDPOINT`) and the pass-three pattern interiors
@@ -1140,7 +1100,6 @@ impl LoopMesh {
                 pre_len,
                 cut_count: cut_edges.len(),
                 anchor,
-                resplit_mark: None,
             });
         }
 
@@ -1150,15 +1109,15 @@ impl LoopMesh {
     /// Open the output slots for pass two: push the recorder's edge layer (the
     /// cut layer has just been popped, so the pool hands its buffer straight
     /// back) and stamp the §1 re-split mark on every recorded face, in scan
-    /// order, keeping each mark's index on its record.
+    /// order.
     fn push_geom_recorder(
         &mut self,
         guard_layer: crate::op_flags::FaceOpFlagLayer,
-        records: &mut [FaceRecord],
+        records: &[FaceRecord],
     ) -> GeomRecorder {
         let mut geom = GeomRecorder::new(self.push_edge_op_flag_layer(), guard_layer);
         for record in records {
-            record.resplit_mark = geom.record_resplit_face(self, record.face);
+            geom.record_resplit_face(self, record.face);
         }
         geom
     }
@@ -1276,7 +1235,7 @@ impl LoopMesh {
             }
             (3, 3) => {
                 if params.use_grid_fill {
-                    self.tri_three_cut(&ring, geom);
+                    self.tri_lattice_fill(&ring, 1, layer, params, geom);
                 }
             }
             (4, 1) => {
@@ -1292,7 +1251,7 @@ impl LoopMesh {
             }
             (4, 4) => {
                 if params.use_grid_fill {
-                    self.quad_four_cut(face, &ring, layer, params, geom);
+                    self.quad_grid_fill(&ring, 1, layer, params, geom);
                 }
             }
             // §5.2 adjacent case, non-default strategy — the only two-cut row a
@@ -1637,37 +1596,6 @@ impl LoopMesh {
         Self::two_cut_runs(rim).is_some_and(|runs| runs.adjacent)
     }
 
-    /// §6.3 — triangle, three edges cut. Cycle is `v0, m01, v1, m12, v2, m20`;
-    /// connect the three midpoints pairwise into the centre triangle.
-    /// 1 tri -> 4 tris.
-    fn tri_three_cut(&mut self, ring: &[(VertexKey, bool)], geom: &mut GeomRecorder) {
-        let (v, _) = Self::rotate_to_first_midpoint(ring);
-        // v = [m01, v1, m12, v2, m20, v0].
-        let (m01, m12, m20) = (v[0], v[2], v[4]);
-
-        // The §6.3 pair list, verbatim and in order. The endpoint order within a
-        // pair is normative (§7.0.1): the first-named vert is the one whose fan
-        // the carrier search scans and whose loop the split retains the parent on.
-        //
-        // m20 -> m12 peels the corner triangle {m12, v2, m20}.
-        let peel_a = self.template_connect(m20, m12);
-        // m20 -> m01 peels {m20, v0, m01} from the remaining pentagon.
-        let peel_b = self.template_connect(m20, m01);
-        // m12 -> m01 closes the centre triangle, peeling {m01, v1, m12}.
-        let peel_c = self.template_connect(m12, m01);
-
-        // §1 / §6.3 Output-slot note: this is a grid-style fill — its three
-        // connecting edges and its new fragment faces are inner. The original
-        // `face` keeps its identity (the re-split mark, stamped by the dispatch
-        // scan), so it goes to geom.out only; the peeled corner fragments are
-        // inner faces. A connect §7.0 dropped created nothing, so it contributes
-        // to no slot.
-        for (corner, inner) in [peel_a, peel_b, peel_c].into_iter().flatten() {
-            geom.record_inner_face(self, corner);
-            geom.record_inner_edge(self, inner);
-        }
-    }
-
     /// §5.1 — quad, one edge cut. Cycle is `v0, m, v1, v2, v3`; connect `m` into
     /// the interior to the two opposite corners `v3` and `v2`. 1 quad -> 3
     /// triangular fragments.
@@ -1763,10 +1691,9 @@ impl LoopMesh {
 
         // 2. Inner vert c at the midpoint of the m01-m12 cut. The edge_split
         //    wrapper places c at t = 0.5 and applies the §7.2 two-source blend
-        //    of the cut's endpoints (m01, m12) — exactly the documented inner-
-        //    vert rule, *not* the §5.4 face-wide centroid. `c` is the lone
-        //    non-grid interior vert that is inner (§1); its two interior
-        //    half-edges are *not* inner.
+        //    of the cut's endpoints (m01, m12), the rule §5.4's centre follows
+        //    too. `c` is the lone non-grid interior vert that is inner (§1); its
+        //    two interior half-edges are *not* inner.
         let (c, _c_half) = self.edge_split(corner_cut_edge, m01, 0.5);
         // §7.0.3 — this split adds a flat corner to *every* face on the corner-cut
         // edge, and one of them can be a face whose own template is still pending
@@ -1887,97 +1814,6 @@ impl LoopMesh {
         self.template_connect(m01, m23);
     }
 
-    /// §5.4 — quad, all four edges cut. Cycle is
-    /// `v0, m01, v1, m12, v2, m23, v3, m30`; insert one inner vert `c` at the
-    /// centroid and connect each rim midpoint to it (the "plus" split).
-    /// 1 quad -> 2x2 grid (4 quads).
-    fn quad_four_cut(
-        &mut self,
-        face: FaceKey,
-        ring: &[(VertexKey, bool)],
-        layer: crate::op_flags::VertOpFlagLayer,
-        params: &SubdivideParams,
-        geom: &mut GeomRecorder,
-    ) {
-        let (v, _) = Self::rotate_to_first_midpoint(ring);
-        // v = [m01, v1, m12, v2, m23, v3, m30, v0].
-        let (m01, m12, m23, m30) = (v[0], v[2], v[4], v[6]);
-        let (c0, c1, c2, c3) = (v[7], v[1], v[3], v[5]); // original corners v0..v3
-
-        // The §5.4 pair list: the m01 - m23 bar first, then the centre vert `c`
-        // born by splitting it, then c - m30 and m12 - c (note `c` is named first
-        // in one and second in the other; the order is normative, §7.0.1).
-        //
-        // §7.0.2 — the bar can be dropped, the same way §5.2.2's corner cut can:
-        // the carrier is whichever face in the *mesh* holds the pair with fewest
-        // corners, and a fragment left by an earlier-applied face's surgery can
-        // hold the two opposite midpoints adjacent. Without the bar there is no
-        // centre vert and no grid, so lay nothing rather than fabricate one.
-        let Some((_hex_b, diag)) = self.template_connect(m01, m23) else {
-            return;
-        };
-        let mids = self.edge_split_n(diag, m01, 1);
-        let c = mids[0];
-        // §7.0.3 — the bar split adds a flat corner to every face on the bar, and
-        // the bar's carrier can be a *pending* face rather than a fragment of this
-        // quad. Tag `c` so that face's abandonment gate can see it.
-        self.vert_op_flag_set(layer, c, PASS_THREE_VERT);
-
-        // §7.2 — the inner vert is a face-wide blend of the four original
-        // corners (equal weights for a quad), not the along-edge blend the
-        // edge_split wrapper applied. Override its position and per-vert
-        // customdata accordingly. (Loop CD on c's corners is left as the
-        // along-diagonal blend, which is the same family of two-source lerp;
-        // pinning the per-corner face average is the natural follow-up.)
-        let centroid = (self.vertex_position(c0)
-            + self.vertex_position(c1)
-            + self.vertex_position(c2)
-            + self.vertex_position(c3))
-            * 0.25;
-        self.set_vertex_position(c, centroid);
-        let w = 0.25_f32;
-        let sources = [
-            (w, c0.as_usize()),
-            (w, c1.as_usize()),
-            (w, c2.as_usize()),
-            (w, c3.as_usize()),
-        ];
-        self.vertex_attribs.interpolate_into(c.as_usize(), &sources);
-
-        // §9.4.4 — under `use_sphere`, the inner vert is snapped onto the sphere
-        // outward from its centroid chord position (the rim midpoints were
-        // already snapped in phase one). Attribute interpolation is unchanged.
-        self.maybe_sphere_project(c, params);
-
-        // Connect the remaining two rim midpoints to c, finishing the four
-        // spokes (m01-c and m23-c already exist as the halved diagonal). If §7.0
-        // routed the diagonal into a neighbour, `c` was born there and these
-        // pairs may have no carrier — a no-op, not an error (§7.0). The inner
-        // slots below are read back off `c`'s actual incidence, so they stay
-        // truthful either way.
-        self.template_connect(c, m30);
-        self.template_connect(m12, c);
-
-        // §1 / §5.4 Output-slot note: this grid fill marks its interior
-        // geometry inner — `c`, the four "plus" spokes, and the new fragment
-        // faces. One fragment keeps `face`'s identity (the re-split mark, stamped
-        // by the dispatch scan) and is in geom.out only; the rest are inner. The
-        // four cells are exactly c's incident faces.
-        geom.record_inner_vert(c);
-        for f in self.vert_face_keys(c) {
-            if f != face {
-                geom.record_inner_face(self, f);
-            }
-        }
-        // The four "plus" spokes are exactly c's incident edges (the halved
-        // diagonal m01-c / c-m23 plus the two new c-m12 / c-m30 splits); each is
-        // an inner edge (§1 geom_inner).
-        let mut disk = self.disk_edges(c);
-        while let Some(spoke) = disk.next(self) {
-            geom.record_inner_edge(self, spoke);
-        }
-    }
-
     // ---- Multi-cut (`cuts >= 2`, §3.3 / §9.5) ----------------------------
 
     /// Multi-cut driver (§3.3 + §9.5). Inserts `N` evenly-spaced midpoints on
@@ -2004,9 +1840,9 @@ impl LoopMesh {
         let (guard_layer, cut_layer, touched) = self.push_flat_corner_guard(edges);
 
         // ---- Pass one: the dispatch scan (§4.4) ----
-        let mut records = self.dispatch_scan(cut_layer, touched, guard_layer, &params);
+        let records = self.dispatch_scan(cut_layer, touched, guard_layer, &params);
         self.pop_edge_op_flag_layer(cut_layer);
-        let mut geom = self.push_geom_recorder(guard_layer, &mut records);
+        let mut geom = self.push_geom_recorder(guard_layer, &records);
 
         let midpoint_layer = self.push_vert_op_flag_layer();
 
@@ -2095,8 +1931,8 @@ impl LoopMesh {
     /// Decompose a touched face's post-§3.3 rim — `(vert, is_cut_vert)` in loop
     /// order — into its original corners and, for each side, the ordered midpoint
     /// run between consecutive corners (in face-traversal order). A side with an
-    /// empty run was not cut. The §9.5 lattice patterns index these; the §7.1
-    /// strip does not (it reads its two runs off the rim directly).
+    /// empty run was not cut. The §9.5.3 fans and the three-edge quad index these; the
+    /// fills and the §7.1 strip read the rim directly.
     ///
     /// `None` for an all-midpoint ring, which has no corner to rotate to. That is
     /// not an invariant to assert on: pass three's own surgery can leave a face
@@ -2215,7 +2051,8 @@ impl LoopMesh {
         // corners still carrying the recorded anchor. Anything else is a ring the
         // pattern was never matched for. It is read straight off the rim, so the
         // strip — which reads its two runs off the rim as well — never pays for
-        // the §9.5 lattice decomposition it does not use.
+        // the decomposition into sides, which only the §9.5.3 fans and the
+        // three-edge quad use.
         //
         // §7.1 exempts a *fallback* record from the anchor clause — it locates its
         // runs on the re-derived ring, never by rotating to an anchor, so the
@@ -2269,6 +2106,18 @@ impl LoopMesh {
                 self.two_edge_strip(face, &rim, geom);
                 return;
             }
+            (4, 4) => {
+                if params.use_grid_fill {
+                    self.quad_grid_fill(&rim, cuts as usize, layer, params, geom);
+                }
+                return;
+            }
+            (3, 3) => {
+                if params.use_grid_fill {
+                    self.tri_lattice_fill(&rim, cuts as usize, layer, params, geom);
+                }
+                return;
+            }
             _ => {}
         }
 
@@ -2279,16 +2128,6 @@ impl LoopMesh {
 
         let n = cuts as usize;
         match (census.corner_count, census.run_count) {
-            (4, 4) => {
-                if params.use_grid_fill {
-                    self.quad_grid_fill(record, &corners, &sides, n, layer, params, geom);
-                }
-            }
-            (3, 3) => {
-                if params.use_grid_fill {
-                    self.tri_lattice_fill(record, &corners, &sides, n, layer, params, geom);
-                }
-            }
             (4, 1) => {
                 if params.use_single_edge {
                     self.quad_one_edge_fan(&corners, &sides, n);
@@ -2309,245 +2148,185 @@ impl LoopMesh {
         }
     }
 
-    /// Capture what a lattice fill's cells take from `face`. Must run before the
-    /// face is killed: the first cell recycles its slot. Allocates only when the
-    /// mesh has face layers.
-    fn capture_lattice_source(&self, face: FaceKey) -> LatticeSource {
-        let source = self.faces.get(face);
-        LatticeSource {
-            flags: source.eflags,
-            normal: source.normal,
-            layers: self.face_attribs.snapshot_slots(&[face.as_usize()]),
-        }
-    }
-
-    /// Create a lattice cell face from a vert ring, reusing existing boundary
-    /// edges and creating interior edges once. The new face takes the source
-    /// face's layers (§7.2 one-source copy), its stored normal and its flags;
-    /// only the cell that stands in for the source (`is_standin`) takes
-    /// selection. Each cell edge is recorded into `geom.out`; any cell edge that
-    /// is not a phase-one edge-half (so it lies strictly inside the source face)
-    /// is also an inner edge (§1 geom_inner).
-    fn create_lattice_cell(
+    /// Lay one connect of a grid fill and record what it made: the edge and the
+    /// new face are both inner (§1). `None` when §7.0.2 refuses the connect, or
+    /// when an endpoint is missing because the bar it was to sit on was refused.
+    fn connect_fill_nodes(
         &mut self,
-        ring: &[VertexKey],
-        source: &LatticeSource,
-        is_standin: bool,
+        first: Option<VertexKey>,
+        second: Option<VertexKey>,
         geom: &mut GeomRecorder,
-    ) -> FaceKey {
-        let count = ring.len();
-        let mut cell_edges: SmallVec<[EdgeKey; 4]> = SmallVec::new();
-        for i in 0..count {
-            let a = ring[i];
-            let b = ring[(i + 1) % count];
-            let e = self.create_edge([a, b], EdgeCreateFlags::NO_DUPLICATE);
-            geom.record_lattice_edge(self, e);
-            cell_edges.push(e);
-        }
-        let new_face = self.face_create(ring, &cell_edges, FaceCreateFlags::NONE);
-        self.face_attribs
-            .restore_slot(new_face.as_usize(), &source.layers, 0);
-        let cell = self.faces.get_mut(new_face);
-        cell.eflags = source.flags;
-        if !is_standin {
-            cell.eflags.remove(ElementFlags::SELECTED);
-        }
-        cell.normal = source.normal;
-        new_face
+    ) -> Option<EdgeKey> {
+        let (cell, edge) = self.template_connect(first?, second?)?;
+        geom.record_inner_face(self, cell);
+        geom.record_inner_edge(self, edge);
+        Some(edge)
     }
 
-    /// §9.5.1 — fully-cut quad, the `(N+1)x(N+1)` grid. `corners` is
-    /// `[v0, v1, v2, v3]` in loop order; `sides[k]` is the midpoint run on the
-    /// edge `corners[k]->corners[k+1]`. Builds the node grid (rim midpoints +
-    /// `N*N` interior bilinear verts), kills the n-gon, and emits `(N+1)^2`
-    /// quad cells.
+    /// Lay one bar of a grid fill between the ends of `nodes` and cut it once per
+    /// slot between them, from the first end (§3.3), filling those slots. A
+    /// refused bar leaves them empty and returns false.
+    fn lay_fill_bar(
+        &mut self,
+        nodes: &mut [Option<VertexKey>],
+        layer: crate::op_flags::VertOpFlagLayer,
+        geom: &mut GeomRecorder,
+    ) -> bool {
+        let [Some(first), interior @ .., last] = nodes else {
+            return false;
+        };
+        let Some(bar) = self.connect_fill_nodes(Some(*first), *last, geom) else {
+            return false;
+        };
+        let mut near = *first;
+        let cuts = interior.len();
+        for (done, slot) in interior.iter_mut().enumerate() {
+            let (node, piece) = self.edge_split(bar, near, 1.0 / (cuts - done + 1) as f32);
+            // §7.0.3 — the cut adds a flat corner to every face on the bar, and
+            // the bar's carrier can be a *pending* face rather than a fragment of
+            // this one. The tag lets that face's abandonment gate see it.
+            self.vert_op_flag_set(layer, node, PASS_THREE_VERT);
+            geom.record_inner_vert(node);
+            geom.record_inner_edge(self, piece);
+            *slot = Some(node);
+            near = node;
+        }
+        true
+    }
+
+    /// Put a fill's interior node at `corner_blend`, the blend of the face's
+    /// corners, and onto the sphere under `use_sphere` (§9.4.4).
+    fn place_fill_node(&mut self, node: VertexKey, corner_blend: Vec3, params: &SubdivideParams) {
+        self.set_vertex_position(node, corner_blend);
+        self.maybe_sphere_project(node, params);
+    }
+
+    /// §5.4 / §9.5.1 — fully-cut quad, the `(N+1)x(N+1)` grid, whose `N = 1` case
+    /// is the "plus" split. `rim` is the face's post-cut loop cycle.
+    ///
+    /// The fill is the guide's sequence of connects and edge cuts. Data on the
+    /// nodes, the cell that keeps the face's handle and the creation order all
+    /// follow from it, so neither the order of the connects nor the order of the
+    /// endpoints within one is free.
     fn quad_grid_fill(
         &mut self,
-        record: &FaceRecord,
-        corners: &[VertexKey],
-        sides: &[Vec<VertexKey>],
-        n: usize,
+        rim: &[(VertexKey, bool)],
+        cuts: usize,
         layer: crate::op_flags::VertOpFlagLayer,
         params: &SubdivideParams,
         geom: &mut GeomRecorder,
     ) {
-        let face = record.face;
-        let (v0, v1, v2, v3) = (corners[0], corners[1], corners[2], corners[3]);
-        let p = [
-            self.vertex_position(v0),
-            self.vertex_position(v1),
-            self.vertex_position(v2),
-            self.vertex_position(v3),
-        ];
+        let Some(root) = rim.iter().position(|(_, is_cut)| !*is_cut) else {
+            return;
+        };
+        let rim_at = |step: usize| Some(rim[(root + step) % rim.len()].0);
 
-        // node[row][col], row,col in 0..=n+1. col increases v0->v1, row
-        // increases v0->v3 (so v2 is at (n+1, n+1)).
-        let dim = n + 2;
-        let mut node = vec![vec![VertexKey::from_usize(0); dim]; dim];
-        node[0][0] = v0;
-        node[0][n + 1] = v1;
-        node[n + 1][n + 1] = v2;
-        node[n + 1][0] = v3;
-        for c in 1..=n {
-            node[0][c] = sides[0][c - 1]; // bottom: v0->v1
-            node[n + 1][c] = sides[2][n - c]; // top: v2->v3, reversed
-        }
-        for r in 1..=n {
-            node[r][n + 1] = sides[1][r - 1]; // right: v1->v2
-            node[r][0] = sides[3][n - r]; // left: v3->v0, reversed
+        // Node `g[i][j]` is at `i * stride + j`: `i` counts from the side c3-c0
+        // to the side c1-c2, `j` from the side c0-c1 to the side c2-c3.
+        let span = cuts + 1;
+        let stride = cuts + 2;
+        let mut nodes: SmallVec<[Option<VertexKey>; 25]> =
+            SmallVec::from_elem(None, stride * stride);
+        for step in 0..span {
+            nodes[step * stride] = rim_at(step);
+            nodes[span * stride + step] = rim_at(span + step);
+            nodes[(span - step) * stride + span] = rim_at(2 * span + step);
+            nodes[span - step] = rim_at(3 * span + step);
         }
 
-        // Interior bilinear verts (§9.5.1). u = col/(N+1), v = row/(N+1).
-        for r in 1..=n {
-            for c in 1..=n {
-                let u = c as f32 / (n as f32 + 1.0);
-                let v = r as f32 / (n as f32 + 1.0);
-                let pos = p[0] * ((1.0 - u) * (1.0 - v))
-                    + p[1] * (u * (1.0 - v))
-                    + p[2] * (u * v)
-                    + p[3] * ((1.0 - u) * v);
-                let vk = self.create_vertex(pos);
-                let sources = [
-                    ((1.0 - u) * (1.0 - v), v0.as_usize()),
-                    (u * (1.0 - v), v1.as_usize()),
-                    (u * v, v2.as_usize()),
-                    ((1.0 - u) * v, v3.as_usize()),
-                ];
-                self.vertex_attribs
-                    .interpolate_into(vk.as_usize(), &sources);
-                // §9.4.4 — snap each interior lattice node onto the sphere.
-                self.maybe_sphere_project(vk, params);
-                // §7.0.3 — a pass-three-born vert, like the §5.2.2 / §5.4 inner
-                // verts. The lattice rebuilds its face rather than splitting an
-                // edge, so this one cannot re-inflate a neighbour today; tagging it
-                // keeps the predicate meaning "minted by pass three", which is what
-                // the gate reads.
-                self.vert_op_flag_set(layer, vk, PASS_THREE_VERT);
-                node[r][c] = vk;
-                geom.record_inner_vert(vk);
-            }
+        for column in 1..=cuts {
+            let start = column * stride;
+            // A refused bar only costs the cross edges that name its nodes.
+            self.lay_fill_bar(&mut nodes[start..start + stride], layer, geom);
         }
 
-        let source = self.capture_lattice_source(face);
-        self.face_kill(face);
-        // §1 / §5.4 Output-slot note: the lattice fill is grid-style — its
-        // interior verts/edges and its fragment faces are inner. The original
-        // face was killed and rebuilt rather than split, so its re-split mark
-        // (stamped in the dispatch scan) moves onto the cell that stands in for
-        // it; the rest are inner faces.
-        let mut first = true;
-        for r in 0..=n {
-            for c in 0..=n {
-                let cell = [
-                    node[r][c],
-                    node[r][c + 1],
-                    node[r + 1][c + 1],
-                    node[r + 1][c],
-                ];
-                let f = self.create_lattice_cell(&cell, &source, first, geom);
-                if first {
-                    geom.replace_resplit_face(self, record.resplit_mark, face, f);
-                    first = false;
-                } else {
-                    geom.record_inner_face(self, f);
+        if params.displaces_verts() {
+            let corners = [0, span * stride, span * stride + span, span]
+                .map(|corner| nodes[corner].map_or(Vec3::ZERO, |v| self.vertex_position(v)));
+            for column in 1..=cuts {
+                for row in 1..=cuts {
+                    let Some(node) = nodes[column * stride + row] else {
+                        continue;
+                    };
+                    let u = column as f32 / span as f32;
+                    let v = row as f32 / span as f32;
+                    let corner_blend = corners[0] * ((1.0 - u) * (1.0 - v))
+                        + corners[1] * (u * (1.0 - v))
+                        + corners[2] * (u * v)
+                        + corners[3] * ((1.0 - u) * v);
+                    self.place_fill_node(node, corner_blend, params);
                 }
             }
         }
+
+        for column in 1..=span {
+            for row in 1..=cuts {
+                let node = column * stride + row;
+                self.connect_fill_nodes(nodes[node], nodes[node - stride], geom);
+            }
+        }
     }
 
-    /// §9.5.2 — fully-cut triangle, the `(N+1)^2`-cell lattice. `corners` is
-    /// `[v0, v1, v2]`; `sides[k]` is the midpoint run on `corners[k]->
-    /// corners[k+1]`. Builds the barycentric node grid (`(N-1)N/2` interior
-    /// verts), kills the n-gon, and emits `(N+1)^2` small triangles.
+    /// §6.3 / §9.5.2 — fully-cut triangle, the `(N+1)^2`-cell lattice, whose
+    /// `N = 1` case is the 1-to-4 split. Laid as the guide's sequence of
+    /// connects and edge cuts (see [`Self::quad_grid_fill`]).
     fn tri_lattice_fill(
         &mut self,
-        record: &FaceRecord,
-        corners: &[VertexKey],
-        sides: &[Vec<VertexKey>],
-        n: usize,
+        rim: &[(VertexKey, bool)],
+        cuts: usize,
         layer: crate::op_flags::VertOpFlagLayer,
         params: &SubdivideParams,
         geom: &mut GeomRecorder,
     ) {
-        let face = record.face;
-        let (v0, v1, v2) = (corners[0], corners[1], corners[2]);
-        let p = [
-            self.vertex_position(v0),
-            self.vertex_position(v1),
-            self.vertex_position(v2),
-        ];
+        let Some(root) = rim.iter().position(|(_, is_cut)| !*is_cut) else {
+            return;
+        };
+        let rim_at = |step: usize| Some(rim[(root + step) % rim.len()].0);
 
-        // rows[s] holds the node run at lattice row s (s = 0 on edge v0->v1,
-        // s = n+1 at apex v2). Row s has (n+2-s) nodes, left->right.
-        let mut rows: Vec<Vec<VertexKey>> = Vec::with_capacity(n + 2);
-        for s in 0..=(n + 1) {
-            let width = n + 1 - s; // last index in the row
-            let mut row: Vec<VertexKey> = Vec::with_capacity(width + 1);
-            for k in 0..=width {
-                let vk = if s == 0 && k == 0 {
-                    v0
-                } else if s == 0 && k == n + 1 {
-                    v1
-                } else if s == n + 1 {
-                    v2
-                } else if s == 0 {
-                    sides[0][k - 1] // bottom: v0->v1
-                } else if k == 0 {
-                    sides[2][n - s] // left edge v2->v0, reversed
-                } else if k == width {
-                    sides[1][s - 1] // right edge v1->v2
-                } else {
-                    // Interior barycentric vert (§9.5.2).
-                    let w2 = s as f32 / (n as f32 + 1.0);
-                    let w1 = k as f32 / (n as f32 + 1.0);
-                    let w0 = 1.0 - w1 - w2;
-                    let pos = p[0] * w0 + p[1] * w1 + p[2] * w2;
-                    let vk = self.create_vertex(pos);
-                    let sources = [
-                        (w0, v0.as_usize()),
-                        (w1, v1.as_usize()),
-                        (w2, v2.as_usize()),
-                    ];
-                    self.vertex_attribs
-                        .interpolate_into(vk.as_usize(), &sources);
-                    // §9.4.4 — snap each interior lattice node onto the sphere.
-                    self.maybe_sphere_project(vk, params);
-                    // §7.0.3 — pass-three-born (see the quad grid's node loop).
-                    self.vert_op_flag_set(layer, vk, PASS_THREE_VERT);
-                    geom.record_inner_vert(vk);
-                    vk
-                };
-                row.push(vk);
-            }
-            rows.push(row);
+        // Node `t[i][j]` is at `row_start(i) + j`: row 0 is c2, row `N + 1` the
+        // side c0-c1, and `j` counts from the side c2-c0 to the side c1-c2.
+        let span = cuts + 1;
+        let row_start = |row: usize| row * (row + 1) / 2;
+        let mut nodes: SmallVec<[Option<VertexKey>; 15]> =
+            SmallVec::from_elem(None, row_start(span + 1));
+        for step in 0..span {
+            nodes[row_start(span) + step] = rim_at(step);
+            nodes[row_start(span - step) + span - step] = rim_at(span + step);
+            nodes[row_start(step)] = rim_at(2 * span + step);
         }
 
-        let source = self.capture_lattice_source(face);
-        self.face_kill(face);
-        // §1 / §6.3 Output-slot note: grid-style fill — interior geometry and
-        // fragments are inner; the original face was killed and rebuilt, so its
-        // re-split mark moves onto the cell standing in for it.
-        let mut first = true;
-        let mut emit_cell = |this: &mut Self, cell: &[VertexKey], geom: &mut GeomRecorder| {
-            let f = this.create_lattice_cell(cell, &source, first, geom);
-            if first {
-                geom.replace_resplit_face(this, record.resplit_mark, face, f);
-                first = false;
-            } else {
-                geom.record_inner_face(this, f);
+        // A refused bar ends the fill, unlike on the quad.
+        let all_laid = (1..=cuts).all(|row| {
+            let start = row_start(row);
+            self.lay_fill_bar(&mut nodes[start..=start + row], layer, geom)
+        });
+
+        if params.displaces_verts() {
+            let corners = [row_start(span), row_start(span) + span, 0]
+                .map(|corner| nodes[corner].map_or(Vec3::ZERO, |v| self.vertex_position(v)));
+            for row in 2..=cuts {
+                for step in 1..row {
+                    let Some(node) = nodes[row_start(row) + step] else {
+                        continue;
+                    };
+                    let w2 = (span - row) as f32 / span as f32;
+                    let w1 = step as f32 / span as f32;
+                    let w0 = 1.0 - w1 - w2;
+                    let corner_blend = corners[0] * w0 + corners[1] * w1 + corners[2] * w2;
+                    self.place_fill_node(node, corner_blend, params);
+                }
             }
-        };
-        for s in 0..=n {
-            let upper = n - s; // top index of the down-triangle run
-                               // Up triangles.
-            for k in 0..=upper {
-                let cell = [rows[s][k], rows[s][k + 1], rows[s + 1][k]];
-                emit_cell(self, &cell, geom);
-            }
-            // Down triangles.
-            for k in 0..upper {
-                let cell = [rows[s][k + 1], rows[s + 1][k + 1], rows[s + 1][k]];
-                emit_cell(self, &cell, geom);
+        }
+
+        if !all_laid {
+            return;
+        }
+        for row in 1..=cuts {
+            for step in 0..row {
+                let near = row_start(row) + step;
+                let below = nodes[row_start(row + 1) + step + 1];
+                self.connect_fill_nodes(nodes[near], below, geom);
+                self.connect_fill_nodes(nodes[near + 1], below, geom);
             }
         }
     }
@@ -3010,6 +2789,8 @@ fn shell_factor(na: Vec3, nb: Vec3) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use glam::Vec3;
 
     use super::*;
@@ -5905,9 +5686,8 @@ mod tests {
     #[test]
     fn slots_all_cut_grid_exact_at_cuts1_and_cuts3() {
         // §1 / §1.1 / §5.4 / §9.5.1 — every edge of a multi-face grid, the shape
-        // where many faces feed the same slots: a shared interior edge's halves
-        // and a lattice's shared cell edges each reach a recorder more than once,
-        // so a dropped or doubled entry shows up as a wrong cardinality.
+        // where many faces feed the same slots, so an entry dropped or recorded
+        // twice shows up as a wrong cardinality.
         let n = 3;
         for cuts in [1u32, 3] {
             let (mut mesh, edges) = grid_all_edges(n);
@@ -7168,8 +6948,8 @@ mod tests {
 
     /// Runs the subdivide and returns `F`'s **post-cut rim** alongside it: its six
     /// original corners plus the `2N` cut verts of the two shared edges, which are
-    /// the first `2N` entries of `geom.verts` (the split verts are recorded in input
-    /// -edge order, and the two shared edges lead the `edges` slice).
+    /// the first `2N` entries of `geom.verts` (the split verts are recorded in the
+    /// mesh's edge order, and the fixture creates the two shared edges first).
     fn subdivide_the_adjacent_pillow(
         create_grid_first: bool,
         cuts: u32,
@@ -7781,5 +7561,618 @@ mod tests {
                 "{got:?} != {want:?} from the stored normals"
             );
         }
+    }
+
+    // ---- §5.4 / §9.5.1 / §9.5.2: the fill's data, kept cell and order ----
+
+    /// A node of a filled face, on the unit lattice [`fill_corners`] spans.
+    type Node = (i32, i32);
+
+    /// Corners of a quad or a triangle that puts every node of its fill at
+    /// `cuts` on integer coordinates: grid node `g[i][j]` at `(i, j)`, lattice
+    /// node `t[i][j]` at `(j, cuts + 1 - i)`.
+    fn fill_corners(corner_count: usize, cuts: usize) -> Vec<Vec3> {
+        let span = (cuts + 1) as f32;
+        match corner_count {
+            3 => vec![Vec3::ZERO, Vec3::X * span, Vec3::Y * span],
+            _ => vec![
+                Vec3::ZERO,
+                Vec3::X * span,
+                Vec3::new(span, span, 0.0),
+                Vec3::Y * span,
+            ],
+        }
+    }
+
+    fn node_of(mesh: &LoopMesh, vert: VertexKey) -> Node {
+        let position = mesh.vertex_position(vert).round();
+        (position.x as i32, position.y as i32)
+    }
+
+    fn cell_nodes(mesh: &LoopMesh, face: FaceKey) -> Vec<Node> {
+        let mut nodes: Vec<Node> = mesh
+            .face_vert_keys(face)
+            .into_iter()
+            .map(|vert| node_of(mesh, vert))
+            .collect();
+        nodes.sort_unstable();
+        nodes
+    }
+
+    fn ran(result: SubdivideResult) -> SubdivideGeom {
+        match result {
+            SubdivideResult::Ran(geom) => geom,
+            SubdivideResult::Unsupported => panic!("expected Ran"),
+        }
+    }
+
+    /// §3.3: the values along an edge from `near` to `far`, both included.
+    fn cut_run(near: f32, far: f32, cuts: usize, rounds: bool) -> Vec<f32> {
+        let mut run = vec![near];
+        for index in 1..=cuts {
+            let factor = 1.0 / (cuts + 2 - index) as f32;
+            let blend = (1.0 - factor) * run[index - 1] + factor * far;
+            run.push(if rounds { blend.round() } else { blend });
+        }
+        run.push(far);
+        run
+    }
+
+    /// §9.5.1 / §9.5.2: the value at every node of a filled face, each side's
+    /// edge being stored in loop order.
+    fn fill_values(corners: &[i32], cuts: usize, rounds: bool) -> HashMap<Node, f32> {
+        let span = cuts as i32 + 1;
+        let ends = match corners.len() {
+            3 => vec![(0, 0), (span, 0), (0, span)],
+            _ => vec![(0, 0), (span, 0), (span, span), (0, span)],
+        };
+        let mut values = HashMap::new();
+        for side in 0..corners.len() {
+            let next = (side + 1) % corners.len();
+            let run = cut_run(corners[side] as f32, corners[next] as f32, cuts, rounds);
+            let ((x0, y0), (x1, y1)) = (ends[side], ends[next]);
+            for (step, value) in run.into_iter().enumerate() {
+                let step = step as i32;
+                let at = |from: i32, to: i32| from + (to - from) / span * step;
+                values.insert((at(x0, x1), at(y0, y1)), value);
+            }
+        }
+        for bar in 1..=cuts as i32 {
+            let (node, length): (Box<dyn Fn(i32) -> Node>, i32) = match corners.len() {
+                3 => (Box::new(move |step| (step, span - bar)), bar),
+                _ => (Box::new(move |step| (bar, step)), span),
+            };
+            let run = cut_run(
+                values[&node(0)],
+                values[&node(length)],
+                length as usize - 1,
+                rounds,
+            );
+            for (step, value) in run.into_iter().enumerate() {
+                values.insert(node(step as i32), value);
+            }
+        }
+        values
+    }
+
+    /// Fill one face whose corners hold `corners` in a float and an integer
+    /// corner layer and in an integer vertex layer, and compare every node.
+    fn assert_fill_blends_at_every_cut(corners: &[i32], cuts: usize, named: &[(Node, i32)]) {
+        let mut mesh = LoopMesh::new();
+        let face = create_face_from_verts(&mut mesh, &fill_corners(corners.len(), cuts));
+        let layer = |name: &'static str, kind| {
+            ElementAttributeDesc::numeric(AttributeKey::custom(name), kind)
+        };
+        let corner_float = mesh
+            .register_loop_attribute(layer("corner_float", AttrType::F32))
+            .unwrap();
+        let corner_int = mesh
+            .register_loop_attribute(layer("corner_int", AttrType::I32))
+            .unwrap();
+        let vert_int = mesh
+            .register_vertex_attribute(layer("vert_int", AttrType::I32))
+            .unwrap();
+        let loops: Vec<LoopKey> = mesh.iter_face_loops(face).collect();
+        for (&corner, &value) in loops.iter().zip(corners) {
+            let vert = mesh.loop_vertex(corner);
+            let corner_layers = mesh.loop_attribs_mut();
+            corner_layers.set_f32(corner_float, corner.as_usize(), value as f32);
+            corner_layers.set_i32(corner_int, corner.as_usize(), value);
+            mesh.vertex_attribs_mut()
+                .set_i32(vert_int, vert.as_usize(), value);
+        }
+
+        let edges = mesh.edge_keys();
+        ran(mesh.subdivide_edges(&edges, SubdivideParams::default().cuts(cuts as u32)));
+
+        let floats = fill_values(corners, cuts, false);
+        let ints = fill_values(corners, cuts, true);
+        for &(node, value) in named {
+            assert_eq!(ints[&node], value as f32, "the guide's value at {node:?}");
+        }
+        let mut wrong = Vec::new();
+        let mut visited = HashSet::new();
+        for cell in mesh.face_keys() {
+            for corner in mesh.iter_face_loops(cell) {
+                let vert = mesh.loop_vertex(corner);
+                let node = node_of(&mesh, vert);
+                visited.insert(node);
+                let got = (
+                    mesh.loop_attribs()
+                        .get_f32(corner_float, corner.as_usize())
+                        .unwrap(),
+                    mesh.loop_attribs()
+                        .get_i32(corner_int, corner.as_usize())
+                        .unwrap(),
+                    mesh.vertex_attribs()
+                        .get_i32(vert_int, vert.as_usize())
+                        .unwrap(),
+                );
+                let want = (floats[&node], ints[&node] as i32);
+                if (got.0 - want.0).abs() > 1e-4 || got.1 != want.1 || got.2 != want.1 {
+                    wrong.push((node, got, want));
+                }
+            }
+        }
+        let row = cuts + 2;
+        let node_count = match corners.len() {
+            3 => row * (row + 1) / 2,
+            _ => row * row,
+        };
+        assert_eq!(visited.len(), node_count, "distinct nodes at {cuts} cuts");
+        assert!(
+            wrong.is_empty(),
+            "{} corners at {cuts} cuts, wrong (node, (corner float, corner int, vert int), \
+             (float, int)): {wrong:?}",
+            corners.len()
+        );
+    }
+
+    #[test]
+    fn multicut_quad_grid_blends_layers_at_every_cut() {
+        let corners = [4, 27, 15, 54];
+        assert_fill_blends_at_every_cut(&corners, 2, &[]);
+        assert_fill_blends_at_every_cut(&corners, 3, &[((1, 0), 10), ((1, 4), 45), ((1, 3), 37)]);
+    }
+
+    #[test]
+    fn multicut_tri_lattice_blends_layers_at_every_cut() {
+        let corners = [24, 10, 48];
+        assert_fill_blends_at_every_cut(&corners, 2, &[((0, 1), 32), ((2, 1), 23), ((1, 1), 28)]);
+        assert_fill_blends_at_every_cut(&corners, 3, &[]);
+    }
+
+    /// §5.4: corners `0, 1, 0, 0` round to 1 and 0 on the bar's ends, and again
+    /// to 1 at the centre. One average of the four corners gives 0.
+    #[test]
+    fn quad_four_cut_centre_blends_the_bar_ends() {
+        let mut mesh = LoopMesh::new();
+        let face = unit_quad(&mut mesh);
+        let layer = mesh
+            .register_vertex_attribute(ElementAttributeDesc::numeric("weight", AttrType::I32))
+            .unwrap();
+        let second = mesh.face_vert_keys(face)[1];
+        mesh.vertex_attribs_mut()
+            .set_i32(layer, second.as_usize(), 1);
+        let edges = mesh.edge_keys();
+
+        ran(mesh.subdivide_edges(&edges, SubdivideParams::default()));
+
+        let centre = find_vert_at(&mesh, Vec3::new(1.0, 1.0, 0.0));
+        assert_eq!(
+            mesh.vertex_attribs().get_i32(layer, centre.as_usize()),
+            Some(1)
+        );
+    }
+
+    /// The kept cell sits opposite the face's first corner on a quad and at the
+    /// first corner on a triangle, wherever the face starts.
+    #[test]
+    fn fill_keeps_the_source_handle_on_one_cell() {
+        for (corner_count, kept_corner) in [(4usize, 2usize), (3, 0)] {
+            for (cuts, start) in (1..=4).flat_map(|cuts| (0..corner_count).map(move |s| (cuts, s)))
+            {
+                let mut corners = fill_corners(corner_count, cuts);
+                corners.rotate_left(start);
+                let mut mesh = LoopMesh::new();
+                let face = create_face_from_verts(&mut mesh, &corners);
+                let kept_vert = mesh.face_vert_keys(face)[kept_corner];
+                mesh.faces
+                    .get_mut(face)
+                    .eflags
+                    .insert(ElementFlags::SELECTED);
+                let edges = mesh.edge_keys();
+
+                let geom =
+                    ran(mesh.subdivide_edges(&edges, SubdivideParams::default().cuts(cuts as u32)));
+
+                let cells = mesh.face_keys();
+                let outside_inner: Vec<FaceKey> = cells
+                    .iter()
+                    .copied()
+                    .filter(|cell| !geom.inner_faces.contains(cell))
+                    .collect();
+                let selected: Vec<FaceKey> = cells
+                    .iter()
+                    .copied()
+                    .filter(|&cell| mesh.face_flags(cell).contains(ElementFlags::SELECTED))
+                    .collect();
+                let what = format!("{corner_count} corners, {cuts} cuts, start {start}");
+                assert_eq!(outside_inner, [face], "left out of geom_inner: {what}");
+                assert_eq!(selected, [face], "still selected: {what}");
+                assert!(
+                    mesh.face_vert_keys(face).contains(&kept_vert),
+                    "the kept cell is at corner {kept_corner}: {what}"
+                );
+            }
+        }
+    }
+
+    /// The verts, edges and faces a fill makes, in storage order, the kept cell
+    /// first among the faces.
+    fn created_by_fill(
+        corner_count: usize,
+        cuts: usize,
+    ) -> (Vec<Node>, Vec<[Node; 2]>, Vec<Vec<Node>>) {
+        let mut mesh = LoopMesh::new();
+        create_face_from_verts(&mut mesh, &fill_corners(corner_count, cuts));
+        let edges = mesh.edge_keys();
+        ran(mesh.subdivide_edges(&edges, SubdivideParams::default().cuts(cuts as u32)));
+        let rim = corner_count * (cuts + 1);
+        (
+            mesh.vert_keys()[rim..]
+                .iter()
+                .map(|&vert| node_of(&mesh, vert))
+                .collect(),
+            mesh.edge_keys()[rim..]
+                .iter()
+                .map(|&edge| mesh.edge_vertices(edge).map(|vert| node_of(&mesh, vert)))
+                .collect(),
+            mesh.face_keys()
+                .into_iter()
+                .map(|face| cell_nodes(&mesh, face))
+                .collect(),
+        )
+    }
+
+    fn sorted(mut nodes: Vec<Node>) -> Vec<Node> {
+        nodes.sort_unstable();
+        nodes
+    }
+
+    #[test]
+    fn multicut_quad_grid_creation_order() {
+        for cuts in [2i32, 3] {
+            let span = cuts + 1;
+            let cell = |x: i32, y: i32| vec![(x, y), (x, y + 1), (x + 1, y), (x + 1, y + 1)];
+            let (mut verts, mut edges) = (Vec::new(), Vec::new());
+            let mut faces = vec![cell(cuts, cuts)];
+            for bar in 1..=cuts {
+                verts.extend((1..=cuts).map(|step| (bar, step)));
+                edges.push([(bar, cuts), (bar, span)]);
+                edges.extend((0..cuts).map(|step| [(bar, step), (bar, step + 1)]));
+                faces.push(cell(bar - 1, cuts));
+            }
+            for column in 1..=span {
+                for step in 1..=cuts {
+                    edges.push([(column, step), (column - 1, step)]);
+                    faces.push(cell(column - 1, step - 1));
+                }
+            }
+            assert_eq!(created_by_fill(4, cuts as usize), (verts, edges, faces));
+        }
+    }
+
+    #[test]
+    fn multicut_tri_lattice_creation_order() {
+        for cuts in [2i32, 3] {
+            let span = cuts + 1;
+            let node = |row: i32, step: i32| (step, span - row);
+            let (mut verts, mut edges) = (Vec::new(), Vec::new());
+            let mut faces = vec![sorted(vec![node(span, 0), node(span, 1), node(cuts, 0)])];
+            for bar in 1..=cuts {
+                verts.extend((1..bar).map(|step| node(bar, step)));
+                edges.push([node(bar, bar - 1), node(bar, bar)]);
+                edges.extend((0..bar - 1).map(|step| [node(bar, step), node(bar, step + 1)]));
+                faces.push(sorted(vec![node(bar - 1, 0), node(bar, 0), node(bar, 1)]));
+            }
+            for bar in 1..=cuts {
+                for step in 0..bar {
+                    let (near, far) = (node(bar, step), node(bar, step + 1));
+                    let below = node(bar + 1, step + 1);
+                    edges.extend([[near, below], [far, below]]);
+                    faces.push(sorted(vec![near, far, below]));
+                    faces.push(sorted(vec![far, below, node(bar + 1, step + 2)]));
+                }
+            }
+            assert_eq!(created_by_fill(3, cuts as usize), (verts, edges, faces));
+        }
+    }
+
+    /// §3: the rim is cut in the mesh's edge order, so nothing in the result
+    /// depends on how the caller lists the edges.
+    #[test]
+    fn rim_is_cut_in_mesh_edge_order() {
+        let storage = |cuts: u32, reorder: fn(&mut Vec<EdgeKey>)| {
+            let (mut mesh, mut edges) = grid_all_edges(2);
+            reorder(&mut edges);
+            ran(mesh.subdivide_edges(&edges, SubdivideParams::default().cuts(cuts)));
+            let verts: Vec<Vec3> = mesh
+                .vert_keys()
+                .into_iter()
+                .map(|vert| mesh.vertex_position(vert))
+                .collect();
+            let edges: Vec<[VertexKey; 2]> = mesh
+                .edge_keys()
+                .into_iter()
+                .map(|edge| mesh.edge_vertices(edge))
+                .collect();
+            let faces: Vec<Vec<VertexKey>> = mesh
+                .face_keys()
+                .into_iter()
+                .map(|face| mesh.face_vert_keys(face))
+                .collect();
+            (verts, edges, faces)
+        };
+        for cuts in [1, 2] {
+            let in_order = storage(cuts, |_| {});
+            assert!(
+                storage(cuts, |edges| edges.reverse()) == in_order,
+                "reversed, {cuts} cuts"
+            );
+            assert!(
+                storage(cuts, |edges| edges.rotate_left(5)) == in_order,
+                "rotated, {cuts} cuts"
+            );
+        }
+    }
+
+    /// §1 / §3: an edge listed twice is cut once, wherever the second entry
+    /// stands, so its face fills and no slot holds an element twice.
+    #[test]
+    fn edge_listed_twice_is_cut_once() {
+        let cases: [(&[usize], u32, _); 6] = [
+            (&[0, 2, 0], 1, (6, 7, 2)),
+            (&[0, 0, 2], 2, (8, 10, 3)),
+            (&[2, 0, 0], 2, (8, 10, 3)),
+            (&[0, 1, 2, 3, 3], 1, (9, 12, 4)),
+            (&[1, 0, 1, 2, 3], 2, (16, 24, 9)),
+            (&[3, 3, 2, 1, 0], 3, (25, 40, 16)),
+        ];
+        for (order, cuts, want) in cases {
+            let mut mesh = LoopMesh::new();
+            unit_quad(&mut mesh);
+            let all = mesh.edge_keys();
+            let edges: Vec<EdgeKey> = order.iter().map(|&index| all[index]).collect();
+
+            let geom = ran(mesh.subdivide_edges(&edges, SubdivideParams::default().cuts(cuts)));
+
+            let what = format!("{cuts} cuts, listed as {order:?}");
+            assert_eq!(counts(&mesh), want, "{what}");
+            let cut_edges = edges.len() - 1;
+            assert_eq!(
+                (geom.split_verts.len(), geom.split_edges.len()),
+                (cut_edges * cuts as usize, cut_edges * (cuts as usize + 1)),
+                "{what}"
+            );
+            no_dup(&geom.verts, &what);
+            no_dup(&geom.edges, &what);
+            no_dup(&geom.faces, &what);
+        }
+    }
+
+    /// §9.2.3.3: a corner between cut edges takes the displacement of the last
+    /// one in the mesh's edge order, however the caller lists them.
+    #[test]
+    fn fractal_shared_corner_takes_the_last_edge_in_mesh_order() {
+        let params = SubdivideParams::default().fractal(1.0).seed(3);
+        let orders: [&[usize]; 4] = [&[0, 1, 2, 3], &[3, 2, 1, 0], &[1, 0], &[0, 1]];
+        for (cuts, order) in [1, 2].into_iter().flat_map(|c| orders.map(|o| (c, o))) {
+            let mut mesh = LoopMesh::new();
+            let verts = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0)]
+                .map(|(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.0)));
+            let all = [[3, 0], [0, 1], [1, 2], [2, 3]].map(|ends: [usize; 2]| {
+                mesh.create_edge(ends.map(|end| verts[end]), EdgeCreateFlags::NONE)
+            });
+            mesh.face_create(
+                &verts,
+                &[all[1], all[2], all[3], all[0]],
+                FaceCreateFlags::NONE,
+            );
+            mesh.mesh_normals_update();
+            let offset = mesh.fractal_offset(&params).unwrap();
+            let want = verts.map(|vert| {
+                let position = mesh.vertex_position(vert);
+                let last = (0..4)
+                    .rev()
+                    .find(|index| {
+                        order.contains(index) && mesh.edge_vert_keys(all[*index]).contains(&vert)
+                    })
+                    .map(|index| all[index]);
+                last.map_or(position, |edge| {
+                    let context = mesh.fractal_edge_context(edge, mesh.edge_vert_keys(edge)[0]);
+                    fractal_displace(position, offset, &context, &params)
+                })
+            });
+            let edges: Vec<EdgeKey> = order.iter().map(|&index| all[index]).collect();
+
+            ran(mesh.subdivide_edges(&edges, params.cuts(cuts)));
+
+            assert_eq!(
+                verts.map(|vert| mesh.vertex_position(vert)),
+                want,
+                "{cuts} cuts, listed as {order:?}"
+            );
+        }
+    }
+
+    /// §6.3: `corner` shares the two edges at `apex` with `refused` and is
+    /// re-split first, so its corner triangle already joins the ends of the
+    /// triangle's first connect. That one is refused and ends the fill, though a
+    /// diagonal of `refused` is free for each of the other two.
+    #[test]
+    fn tri_three_cut_stops_at_a_refused_first_connect() {
+        let mut mesh = LoopMesh::new();
+        let [v0, v1, apex, far] = [Vec3::ZERO, Vec3::X * 2.0, Vec3::Y * 2.0, Vec3::splat(2.0)]
+            .map(|position| mesh.create_vertex(position));
+        let [side, right, left, to_far, from_far] =
+            [[v0, v1], [v1, apex], [apex, v0], [v1, far], [far, v0]]
+                .map(|ends| mesh.create_edge(ends, EdgeCreateFlags::NONE));
+        let tri = [v0, v1, apex];
+        let placeholder = mesh.face_create(&tri, &[side, right, left], FaceCreateFlags::NONE);
+        // The radial order starts at `corner`, but `refused` takes the lower face
+        // slot and so is filled last (§4.4).
+        mesh.face_create(
+            &[v0, apex, v1, far],
+            &[left, right, to_far, from_far],
+            FaceCreateFlags::NONE,
+        );
+        mesh.face_kill(placeholder);
+        let refused = mesh.face_create(&tri, &[side, right, left], FaceCreateFlags::NONE);
+
+        let geom = ran(mesh.subdivide_edges(
+            &[side, right, left],
+            SubdivideParams::default().quad_corner_type(QuadCornerType::Path),
+        ));
+
+        assert_eq!(mesh.face_len(refused), 6);
+        assert_eq!(counts(&mesh), (7, 10, 4), "three pieces of `corner`");
+        assert_eq!((geom.inner_edges.len(), geom.inner_faces.len()), (0, 0));
+    }
+
+    /// Two quads on the same four edges, all cut. BMesh defines the result only
+    /// for opposite windings at an even count, where both fill. Elsewhere one
+    /// quad's bars land in the other, pending one, and what is asserted is
+    /// loopmesh's own result: one quad fills and the other stays whole.
+    #[test]
+    fn multicut_coincident_quads_fill_without_a_panic() {
+        for (cuts, opposite) in [(2usize, true), (2, false), (3, true), (3, false)] {
+            let mut mesh = LoopMesh::new();
+            let face = create_face_from_verts(&mut mesh, &fill_corners(4, cuts));
+            let mut verts = mesh.face_vert_keys(face);
+            let edges = mesh.edge_keys();
+            let mut sides = edges.clone();
+            if opposite {
+                verts.reverse();
+                sides = vec![edges[2], edges[1], edges[0], edges[3]];
+            }
+            mesh.face_create(&verts, &sides, FaceCreateFlags::NONE);
+
+            let geom =
+                ran(mesh.subdivide_edges(&edges, SubdivideParams::default().cuts(cuts as u32)));
+
+            mesh.validate_topology();
+            let mut lens: Vec<usize> = mesh
+                .face_keys()
+                .into_iter()
+                .map(|cell| mesh.face_len(cell))
+                .collect();
+            lens.sort_unstable();
+            let cells = (cuts + 1) * (cuts + 1);
+            let (want_lens, inner_faces) = if opposite && cuts % 2 == 0 {
+                (vec![4; 2 * cells], 2 * (cells - 1))
+            } else {
+                let mut lens = vec![4; cells];
+                lens.push(4 * (cuts + 1));
+                (lens, cells - 1)
+            };
+            let filled = inner_faces / (cells - 1);
+            let what = format!("{cuts} cuts, opposite windings: {opposite}");
+            assert_eq!(lens, want_lens, "face lengths: {what}");
+            assert_eq!(
+                (
+                    geom.inner_verts.len(),
+                    geom.inner_edges.len(),
+                    geom.inner_faces.len()
+                ),
+                (
+                    4 * cuts + filled * cuts * cuts,
+                    filled * 2 * cuts * (cuts + 1),
+                    inner_faces
+                ),
+                "geom_inner: {what}"
+            );
+            if filled == 2 {
+                assert_eq!((cuts, counts(&mesh), inner_faces), (2, (20, 36, 18), 16));
+            }
+        }
+    }
+
+    /// §9.5.2: `filled` lies over `refused` on the same three edges and is
+    /// filled first, so its corner cells already join the ends of the other's
+    /// first bar. That bar is refused, which stops the fill.
+    #[test]
+    fn multicut_tri_lattice_stops_at_a_refused_bar() {
+        let mut mesh = LoopMesh::new();
+        let placeholder = create_face_from_verts(&mut mesh, &fill_corners(3, 2));
+        let verts = mesh.face_vert_keys(placeholder);
+        let edges = mesh.edge_keys();
+        // The radial order of `edges` starts at `filled`, while `refused` takes
+        // the lower face slot and so is filled last (§4.4).
+        let filled = mesh.face_create(&verts, &edges, FaceCreateFlags::NONE);
+        mesh.face_kill(placeholder);
+        let back = [verts[1], verts[0], verts[2]];
+        let refused = mesh.face_create(
+            &back,
+            &[edges[0], edges[2], edges[1]],
+            FaceCreateFlags::NONE,
+        );
+        assert!(refused.as_usize() < filled.as_usize());
+
+        ran(mesh.subdivide_edges(&edges, SubdivideParams::default().cuts(2)));
+
+        assert_eq!(counts(&mesh), (10, 18, 10), "nine cells and one whole face");
+        assert_eq!(mesh.face_len(refused), 9);
+    }
+
+    /// §9.5.1: `template` shares two opposite edges with `grid` and is re-split
+    /// first by §9.5.3.4, which joins two of the three pairs of cut verts that
+    /// `grid`'s bars need. Those bars are refused, the third is laid and cut, and
+    /// of the cross edges only those to the side next to it have both ends.
+    #[test]
+    fn multicut_quad_grid_skips_refused_bars() {
+        let mut mesh = LoopMesh::new();
+        let grid_corners = fill_corners(4, 3);
+        let verts: Vec<VertexKey> = grid_corners
+            .iter()
+            .map(|&corner| mesh.create_vertex(corner))
+            .collect();
+        let [v0, v1, v2, v3] = [verts[0], verts[1], verts[2], verts[3]];
+        let shared_near = mesh.create_edge([v0, v1], EdgeCreateFlags::NONE);
+        let shared_far = mesh.create_edge([v2, v3], EdgeCreateFlags::NONE);
+        let grid_sides = [[v0, v3], [v2, v1]].map(|e| mesh.create_edge(e, EdgeCreateFlags::NONE));
+        let middle = mesh.create_edge([v1, v2], EdgeCreateFlags::NONE);
+        let uncut = mesh.create_edge([v3, v0], EdgeCreateFlags::NONE);
+        mesh.face_create(
+            &[v1, v0, v3, v2],
+            &[shared_near, grid_sides[0], shared_far, grid_sides[1]],
+            FaceCreateFlags::NONE,
+        );
+        mesh.face_create(
+            &[v0, v1, v2, v3],
+            &[shared_near, middle, shared_far, uncut],
+            FaceCreateFlags::NONE,
+        );
+        let edges: Vec<EdgeKey> = mesh
+            .edge_keys()
+            .into_iter()
+            .filter(|&e| e != uncut)
+            .collect();
+
+        let geom = ran(mesh.subdivide_edges(&edges, SubdivideParams::default().cuts(3)));
+
+        // 4 corners, 15 rim verts, 3 nodes; 7 pieces of `template`, 5 of `grid`.
+        // 21 rim edges, 6 template connects, 4 bar pieces, 3 cross edges.
+        assert_eq!(counts(&mesh), (22, 34, 12));
+        // `template` marks no edge or face inner (§9.5.3.4).
+        assert_eq!(
+            (
+                geom.inner_verts.len(),
+                geom.inner_edges.len(),
+                geom.inner_faces.len()
+            ),
+            (18, 7, 4),
+            "15 rim verts and 3 nodes, 4 bar pieces and 3 cross edges, 4 new cells"
+        );
     }
 }

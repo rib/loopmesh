@@ -83,14 +83,29 @@ impl LoopMesh {
         self.face_loop_connect_edge(new_edge, l_f1);
         self.face_loop_connect_edge(new_edge, l_f2);
 
-        // 6. Resolve which side has the original first_edge_loop. Walk
-        //    face's new cycle (starting from l_f1); if it contains the
-        //    original first loop, face keeps it; otherwise face2 takes it.
+        // 6. Hand the new cycle's loops to face2, noting whether the original
+        //    first loop is among them. The split adds two loops to the original
+        //    cycle, so the kept face's length follows from the new one's.
         let original_first = self.faces.get(face).first_edge_loop;
-        let face1_loops: Vec<LoopKey> = self.face_loop_iter(l_f1).collect();
-        let first_on_face1 = face1_loops.contains(&original_first);
+        let mut first_on_face2 = false;
+        let mut face2_len = 0;
+        let mut l = l_f2;
+        loop {
+            first_on_face2 |= l == original_first;
+            face2_len += 1;
+            let on_face2 = self.loops.get_mut(l);
+            on_face2.face = face2;
+            l = on_face2.face_loop_links.next;
+            if l == l_f2 {
+                break;
+            }
+        }
+        self.faces.get_mut(face2).len = face2_len;
+        let kept = self.faces.get_mut(face);
+        kept.len = kept.len + 2 - face2_len;
 
-        if first_on_face1 {
+        // 7. The half holding the original first loop keeps it.
+        if !first_on_face2 {
             // face keeps original_first. Pick a "near" loop on face2 as its
             // first, so the two halves stay aligned.
             let orig_prev = self.loops.get(original_first).face_loop_links.prev;
@@ -117,19 +132,6 @@ impl LoopMesh {
             };
             self.faces.get_mut(face).first_edge_loop = face1_first;
         }
-
-        // 7. Re-stamp face pointers for loops that now belong to face2, and
-        //    recompute both face lengths.
-        let face2_first = self.faces.get(face2).first_edge_loop;
-        let face2_loops: Vec<LoopKey> = self.face_loop_iter(face2_first).collect();
-        for &l in &face2_loops {
-            self.loops.get_mut(l).face = face2;
-        }
-        self.faces.get_mut(face2).len = face2_loops.len() as u32;
-
-        let face1_first = self.faces.get(face).first_edge_loop;
-        let face1_len = self.face_loop_iter(face1_first).count();
-        self.faces.get_mut(face).len = face1_len as u32;
 
         (face2, new_edge, l_f2)
     }

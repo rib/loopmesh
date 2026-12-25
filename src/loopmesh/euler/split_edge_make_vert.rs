@@ -1,3 +1,5 @@
+use smallvec::SmallVec;
+
 use crate::loopmesh::*;
 
 impl LoopMesh {
@@ -57,7 +59,7 @@ impl LoopMesh {
         //    rebuild re-appends half its loops to the very edge it is draining,
         //    so an in-place walk could re-enter the cycle (§8.7 contrasts the
         //    edge splice, which needs no snapshot for exactly that reason).
-        let original_loops: Vec<LoopKey> = self.edge_radial_iter(edge).collect();
+        let original_loops: SmallVec<[LoopKey; 4]> = self.edge_radial_iter(edge).collect();
 
         // Detach every loop from `edge`'s radial cycle in one shot — the
         // per-loop reattach below decides which of (edge, e_new) it belongs to.
