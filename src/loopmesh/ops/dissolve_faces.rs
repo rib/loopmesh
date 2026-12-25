@@ -33,9 +33,9 @@ impl LoopMesh {
     /// `bmesh-guides/operators/DISSOLVE_FACES.md`:
     ///
     /// 1. Tag every input face (§3 walker face-mask).
-    /// 2. From each unvisited input face, BFS across edges whose radial
-    ///    cycle has exactly two faces *both* of which are tagged (§3 +
-    ///    §3.3). Singleton regions are skipped per §3.1.
+    /// 2. From each unvisited input face, walk breadth-first across edges
+    ///    with exactly two tagged faces on their radial cycle (§3.2, §3.3).
+    ///    Singleton regions are skipped per §3.1.
     /// 3. For each region of size ≥ 2, merge via the many-input
     ///    `faces_join` primitive (§4). The primitive kills the interior
     ///    shared edges and any vertex whose every incident edge was
@@ -84,8 +84,8 @@ impl LoopMesh {
         let mut result = DissolveFacesResult::default();
         if !faces.is_empty() {
             // §3 — face mark = "this face is in the input set". The walker
-            // crosses an edge iff its radial cycle has exactly two faces
-            // and both carry this mark.
+            // crosses an edge iff exactly two faces on its radial cycle
+            // carry this mark.
             let in_input = self.push_face_op_flag_layer();
             for &f in faces {
                 self.face_op_flag_set(in_input, f, 0);
@@ -270,11 +270,14 @@ impl LoopMesh {
         }
     }
 
-    /// BFS the manifold region rooted at `seed`. Visits every face
-    /// reachable across an edge whose radial cycle is exactly the seed
-    /// face plus one neighbour, where the neighbour also carries the
-    /// `in_input` mark. Each visited face is stamped with `visited` so
-    /// the caller's outer loop does not re-seed it.
+    /// List the region rooted at `seed` breadth-first, each face visiting its
+    /// edges from its loop head (§3.2). An edge is crossed when exactly two of
+    /// the faces on it carry the `in_input` mark, however many others sit there
+    /// (§3.3). Each listed face is stamped with `visited` so the caller's outer
+    /// loop does not re-seed it.
+    ///
+    /// The order is observable: the join takes the union's face data from the
+    /// first face, and its loop head and winding from the first boundary edge met.
     fn dissolve_faces_walk_region(
         &mut self,
         seed: FaceKey,
@@ -282,23 +285,21 @@ impl LoopMesh {
         visited: crate::op_flags::FaceOpFlagLayer,
     ) -> SmallVec<[FaceKey; 8]> {
         let mut region: SmallVec<[FaceKey; 8]> = SmallVec::new();
-        let mut frontier: SmallVec<[FaceKey; 8]> = SmallVec::new();
-        frontier.push(seed);
+        region.push(seed);
         self.face_op_flag_set(visited, seed, 0);
 
-        while let Some(face) = frontier.pop() {
-            region.push(face);
+        // The list is its own queue: faces before the cursor have been expanded.
+        let mut cursor = 0;
+        while let Some(&face) = region.get(cursor) {
+            cursor += 1;
 
-            // Snapshot the face's perimeter edges; the walker reads radial
-            // cycles but does not mutate the mesh.
-            let edges: SmallVec<[EdgeKey; 8]> =
-                collect_iter::<_, 8>(self, FaceLoops::new(self, face))
-                    .into_iter()
-                    .map(|l| self.loops.get(l).edge)
-                    .filter(|e| !e.is_null())
-                    .collect();
+            let mut face_loops = FaceLoops::new(self, face);
+            while let Some(loop_key) = face_loops.next(self) {
+                let edge = self.loops.get(loop_key).edge;
+                if edge.is_null() {
+                    continue;
+                }
 
-            for edge in edges {
                 // §3.3 crossability predicate: an edge is crossable iff
                 // *exactly two* of its radial faces are in the input set.
                 // The total radial length may be >2 (non-manifold spine
@@ -321,14 +322,11 @@ impl LoopMesh {
                     continue;
                 }
                 let Some(neighbour) = neighbour else { continue };
-                if neighbour == face {
-                    continue;
-                }
                 if self.face_op_flag_test(visited, neighbour, 0) {
                     continue;
                 }
                 self.face_op_flag_set(visited, neighbour, 0);
-                frontier.push(neighbour);
+                region.push(neighbour);
             }
         }
 
@@ -408,6 +406,27 @@ mod tests {
             "merged face has 6 corners: 4+4 minus the two consumed by the interior edge"
         );
         mesh.validate_topology();
+    }
+
+    /// §3.2: breadth-first from the seed, each face's edges taken from its loop
+    /// head, which on this grid is the bottom side, then right, top, left.
+    #[test]
+    fn dissolve_faces_region_is_listed_breadth_first() {
+        let mut mesh = LoopMesh::new();
+        let (_verts, faces) = build_grid_3x3(&mut mesh);
+        let in_input = mesh.push_face_op_flag_layer();
+        for &face in &faces {
+            mesh.face_op_flag_set(in_input, face, 0);
+        }
+        let visited = mesh.push_face_op_flag_layer();
+
+        let region = mesh.dissolve_faces_walk_region(faces[4], in_input, visited);
+
+        let listed: Vec<usize> = region
+            .iter()
+            .map(|face| faces.iter().position(|other| other == face).unwrap())
+            .collect();
+        assert_eq!(listed, [4, 1, 5, 7, 3, 2, 0, 8, 6]);
     }
 
     #[test]
