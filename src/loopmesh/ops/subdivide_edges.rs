@@ -32,26 +32,14 @@ const IN_GEOM_EDGES: u8 = 0;
 const IN_SPLIT_EDGES: u8 = 1;
 const IN_INNER_EDGES: u8 = 2;
 
-/// Bits on the operator's vert op-flag layer. The two must stay **distinct**,
-/// and conflating them is a live bug rather than a tidiness question (§3.1,
-/// §7.0.3):
+/// Bits on the operator's vert op-flag layer, read by the generic strip (§7.1)
+/// alone; a template reads its rim by position (§7.0.3).
 ///
-/// - `MIDPOINT` — a **pass-two** cut vert: one of the midpoints §3 minted on an
-///   input edge. This is the predicate §7.0.3's cut-vert census keys on, and the
-///   one §7.1 finds its runs from.
-/// - `PASS_THREE_VERT` — an interior vert a pass-three *pattern* minted (INNERVERT's
-///   and §5.4's `c`, the §9.5 lattice interiors). Such a vert can re-enter a
-///   *pending* face's ring — the pattern splits an edge whose radial cycle holds
-///   that face — and re-inflate a face an earlier connect had carved, back to the
-///   very corner count the pending template was recorded with. The abandonment
-///   gate therefore rejects any live ring carrying one: it is the direct,
-///   winding-independent answer to "was I carved?", where a corner-count test
-///   passes and an anchor-membership test is a coin-flip on which corner the
-///   carve happened to peel.
-///
-/// Both verts are `geom_inner.out` members (§1), so an implementation that keys
-/// the census on the *output* mark counts a pattern's `c` as a cut vert and
-/// mis-passes exactly the case the census exists to catch.
+/// - `MIDPOINT` — a vert §3 cut into an input edge.
+/// - `PASS_THREE_VERT` — an inner vert a template cut into an edge it had laid.
+///   That edge can lie across a face still waiting, so the vert marks a rim that
+///   changed after pass two. It is a `geom_inner.out` member too (§1), so the
+///   output mark cannot tell the two apart.
 const MIDPOINT: u8 = 1;
 const PASS_THREE_VERT: u8 = 2;
 
@@ -631,39 +619,61 @@ fn insert_edge(
     }
 }
 
+/// §4.1 — the re-split patterns that have a template. Every other cut face is the
+/// generic strip's (§7.1) or stays flat (§4.3).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Template {
+    TriOneEdge,
+    TriFill,
+    QuadOneEdge,
+    QuadInnerVert,
+    QuadPath,
+    QuadFan,
+    QuadThreeEdges,
+    QuadFill,
+}
+
+impl Template {
+    /// §7.0.3 — how many corners a rim needs to hold every position the template's
+    /// connects read.
+    fn corners_needed(self, cuts: usize) -> usize {
+        match self {
+            Template::TriOneEdge => cuts + 2,
+            Template::QuadOneEdge => cuts + 3,
+            Template::QuadInnerVert | Template::QuadFan => 2 * cuts + 3,
+            Template::QuadPath => 2 * cuts + 4,
+            Template::QuadThreeEdges | Template::TriFill => 3 * cuts + 2,
+            Template::QuadFill => 4 * cuts + 3,
+        }
+    }
+}
+
 /// §4.4 — one entry of the dispatch scan's record, taken on the face's
-/// **pre-cut** ring. The pattern itself is re-matched against the live ring at
-/// apply time (which is equivalent for a face that has not been carved, and for
-/// one that has, the abandonment test below fires first); what pass one has to
-/// carry forward is the ring shape the pattern was matched *for*.
+/// **pre-cut** ring.
 #[derive(Copy, Clone, Debug)]
 struct FaceRecord {
     face: FaceKey,
-    /// Corner count before any edge was cut (the template's own size for a
-    /// template face; any `n >= 3` for a fallback face).
+    /// `None` leaves the face to the fallback (§4.3).
+    template: Option<Template>,
+    /// Corner count before any edge was cut.
     pre_len: usize,
     /// How many of the face's ring edges are input edges — the **true** count.
-    /// The flat-corner guard gates the record *decision*, never this value:
-    /// feeding a guard-zeroed count to `expected_len` would abandon a
-    /// flat-cornered face's perfectly good template (§4.4).
+    /// The flat-corner guard gates the record *decision*, never this value (§4.4).
     cut_count: usize,
-    /// §7.0.3 — the anchor corner: the pre-cut corner immediately preceding the
-    /// face's first cut edge in loop order. An original rim corner, so the §3
-    /// splits leave it intact, and it is on the ring iff the ring is still the
-    /// one the pattern was matched against.
+    /// For a template, the corner its pattern starts at (§4.2): the one before the
+    /// run of cut edges, or the face's first corner when every edge is cut. For a
+    /// fallback face, the corner before its first cut edge.
     anchor: VertexKey,
 }
 
 impl FaceRecord {
-    /// §7.0.3 — the ring the apply pass expects to find. Each of the face's cut
-    /// edges contributed `cuts` fresh rim corners in pass two.
+    /// §7.0.3 — the corner count pass two leaves the face with.
     fn expected_len(&self, cuts: u32) -> usize {
         self.pre_len + cuts as usize * self.cut_count
     }
 }
 
-/// §7.0.3 — what the abandonment gate needs to know about a re-derived rim,
-/// read in one walk without decomposing it into corners and sides.
+/// §7.1 — a strip face's rim, counted.
 struct RimCensus {
     corner_count: usize,
     run_count: usize,
@@ -677,54 +687,6 @@ struct RimCensus {
 struct TwoCutRuns {
     run_a: SmallVec<[VertexKey; 4]>,
     run_b: SmallVec<[VertexKey; 4]>,
-}
-
-/// §9.5.3.6 — the post-cut rim of a quad with two **adjacent** edges cut, read by
-/// the guide's names: the shared corner is `v1`, the cut edges `v0-v1` and
-/// `v1-v2`, and their cuts `p_1..p_N` and `q_1..q_N` count along the rim.
-#[derive(Clone, Copy)]
-struct CornerCutRim<'a> {
-    rim: &'a [(VertexKey, bool)],
-    /// Index of `v1` in `rim`.
-    shared: usize,
-    cuts: usize,
-}
-
-impl<'a> CornerCutRim<'a> {
-    /// `None` when no corner has a cut vert on both sides. On a rim of four
-    /// corners and two cut runs that means the cut edges are opposite.
-    fn new(rim: &'a [(VertexKey, bool)], cuts: usize) -> Option<Self> {
-        let len = rim.len();
-        let is_cut = |index: usize| rim[index % len].1;
-        let shared = (0..len).find(|&i| !is_cut(i) && is_cut(i + 1) && is_cut(i + len - 1))?;
-        Some(Self { rim, shared, cuts })
-    }
-
-    /// The vert `steps` after `v0`.
-    fn from_v0(&self, steps: usize) -> VertexKey {
-        let len = self.rim.len();
-        self.rim[(self.shared + len - (self.cuts + 1) + steps) % len].0
-    }
-
-    fn v0(&self) -> VertexKey {
-        self.from_v0(0)
-    }
-
-    fn v2(&self) -> VertexKey {
-        self.from_v0(2 * (self.cuts + 1))
-    }
-
-    fn v3(&self) -> VertexKey {
-        self.from_v0(2 * (self.cuts + 1) + 1)
-    }
-
-    /// `p_i` and the cut it pairs with, `q_{N+1-i}`.
-    fn pair(&self, index: usize) -> (VertexKey, VertexKey) {
-        (
-            self.from_v0(index),
-            self.from_v0(2 * (self.cuts + 1) - index),
-        )
-    }
 }
 
 impl LoopMesh {
@@ -784,11 +746,6 @@ impl LoopMesh {
         self.pop_edge_op_flag_layer(cut_layer);
         let mut geom = self.push_geom_recorder(guard_layer, &records);
 
-        // A vert op-flag layer tags the verts the operator mints: the §3 pass-two
-        // midpoints (`MIDPOINT`) and the pass-three pattern interiors
-        // (`PASS_THREE_VERT`). Pass three reads both — the first to tell original
-        // corners from inserted midpoints on a face's ring (§4.1), the second to
-        // recognise a ring an earlier pattern re-inflated (§7.0.3).
         let midpoint_layer = self.push_vert_op_flag_layer();
 
         // ---- Pass two: per-edge midpoint insertion (§3) ----
@@ -1017,23 +974,34 @@ impl LoopMesh {
 
         let mut records: Vec<FaceRecord> = Vec::with_capacity(touched.len());
         for face in touched {
-            let mut cut_edges: SmallVec<[EdgeKey; 4]> = SmallVec::new();
+            // Which of the face's edges are cut, by position in loop order (§4.1).
+            let mut cut_sides: SmallVec<[usize; 4]> = SmallVec::new();
             let mut pre_len = 0usize;
-            // §7.0.3 — the anchor is the corner just *before* the first cut edge:
-            // a loop's vertex is the tail of the loop's edge, so the loop that
-            // carries the first cut edge carries the anchor too.
-            let mut anchor: Option<VertexKey> = None;
+            // A loop's vertex is the tail of the loop's edge, so the loop that carries
+            // a cut edge carries the corner before it too.
+            let mut before_first_cut: Option<VertexKey> = None;
+            // The corner where a run of cut edges starts after an uncut one. The
+            // first corner's own edge is not compared with the last: if the run
+            // starts there, `before_first_cut` is that corner already.
+            let mut run_start: Option<VertexKey> = None;
+            let mut previous_is_cut = true;
             let mut it = self.face_loops(face);
             while let Some(l) = it.next(self) {
+                let side = pre_len;
                 pre_len += 1;
                 let loop_ref = self.loops.get(l);
                 let (vertex, edge) = (loop_ref.vertex, loop_ref.edge);
-                if !edge.is_null() && self.edge_op_flag_test(cut_layer, edge, CUT_EDGE) {
-                    anchor.get_or_insert(vertex);
-                    cut_edges.push(edge);
+                let is_cut = !edge.is_null() && self.edge_op_flag_test(cut_layer, edge, CUT_EDGE);
+                if is_cut {
+                    before_first_cut.get_or_insert(vertex);
+                    cut_sides.push(side);
+                    if !previous_is_cut {
+                        run_start.get_or_insert(vertex);
+                    }
                 }
+                previous_is_cut = is_cut;
             }
-            let Some(anchor) = anchor else {
+            let Some(before_first_cut) = before_first_cut else {
                 continue;
             };
 
@@ -1041,10 +1009,15 @@ impl LoopMesh {
             // record and nothing else. Template matching keys on the cut-edge
             // mask, which the guard never touches, so a guard-hit face that
             // matches a template is recorded, marked, and re-split as usual.
-            let templated = self.template_matches(pre_len, &cut_edges, params);
-            if !templated && self.face_op_flag_test(guard_layer, face, FLAT_CORNER) {
+            let template = Self::matching_template(pre_len, &cut_sides, params);
+            if template.is_none() && self.face_op_flag_test(guard_layer, face, FLAT_CORNER) {
                 continue;
             }
+
+            let anchor = match template {
+                Some(_) => run_start.unwrap_or(before_first_cut),
+                None => before_first_cut,
+            };
 
             // §7.1.5 — nothing about the fallback's dropped-connect verdict may
             // be carried on the record: it is a query against the *live* mesh at
@@ -1053,8 +1026,9 @@ impl LoopMesh {
             // longer exists later. Each is read where its inputs are still true.
             records.push(FaceRecord {
                 face,
+                template,
                 pre_len,
-                cut_count: cut_edges.len(),
+                cut_count: cut_sides.len(),
                 anchor,
             });
         }
@@ -1078,7 +1052,7 @@ impl LoopMesh {
         geom
     }
 
-    /// §4.1 — does a dedicated §5 / §6 / §9.5 template claim this face? Keyed on
+    /// §4.1 — the §5 / §6 / §9.5 template that claims this face, if any. Keyed on
     /// the pre-cut ring's corner count and cut-edge **mask** (for the ambiguous
     /// quad-two-edge row, whether the two cut edges are adjacent, and which
     /// corner strategy is in force). The pattern gates (`use_single_edge`,
@@ -1088,29 +1062,30 @@ impl LoopMesh {
     /// `quad_corner_type` strategy *is* consulted, because it does not gate a
     /// template, it chooses one (and `STRAIGHT_CUT` chooses none, dropping the
     /// row onto the fallback the guard can reach).
-    fn template_matches(
-        &self,
+    fn matching_template(
         pre_len: usize,
-        cut_edges: &[EdgeKey],
+        cut_sides: &[usize],
         params: &SubdivideParams,
-    ) -> bool {
-        match (pre_len, cut_edges.len()) {
-            (3, 1) | (3, 3) | (4, 1) | (4, 3) | (4, 4) => true,
-            (4, 2) => {
-                params.quad_corner_type != QuadCornerType::StraightCut
-                    && self.edges_share_vertex(cut_edges[0], cut_edges[1])
-            }
-            _ => false,
+    ) -> Option<Template> {
+        match (pre_len, cut_sides.len()) {
+            (3, 1) => Some(Template::TriOneEdge),
+            (3, 3) => Some(Template::TriFill),
+            (4, 1) => Some(Template::QuadOneEdge),
+            // Sides two apart are opposite. Their verts cannot say so: a quad can visit
+            // one twice.
+            (4, 2) if cut_sides[1] - cut_sides[0] != 2 => match params.quad_corner_type {
+                QuadCornerType::InnerVert => Some(Template::QuadInnerVert),
+                QuadCornerType::Path => Some(Template::QuadPath),
+                QuadCornerType::Fan => Some(Template::QuadFan),
+                QuadCornerType::StraightCut => None,
+            },
+            (4, 3) => Some(Template::QuadThreeEdges),
+            (4, 4) => Some(Template::QuadFill),
+            _ => None,
         }
     }
 
-    fn edges_share_vertex(&self, a: EdgeKey, b: EdgeKey) -> bool {
-        let [a0, a1] = self.edge_vert_keys(a);
-        let [b0, b1] = self.edge_vert_keys(b);
-        a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1
-    }
-
-    /// Dispatch and apply the §5 / §6 re-split pattern for one recorded face.
+    /// §4.4 pass three — re-split one recorded face, at any cut count.
     fn resplit_face(
         &mut self,
         record: &FaceRecord,
@@ -1119,138 +1094,60 @@ impl LoopMesh {
         placement: &mut Placement,
         geom: &mut GeomRecorder,
     ) {
-        let face = record.face;
+        // §9.3 — `use_only_quads` and the two gates below stop the *pattern*, not the
+        // record: the face keeps its re-split mark (§4.4) and its rim cut verts.
         let params = placement.params;
-
-        // §7.0.3 — abandonment, first half. An earlier-applied template's connect
-        // may have selected this face as its carrier and carved it down; the ring
-        // the pattern was matched for is then gone, and the template lays
-        // *nothing* rather than indexing a ring it does not describe.
-        if self.face_len(face) != record.expected_len(1) {
+        if params.use_only_quads && record.pre_len != 4 {
+            return;
+        }
+        let Some(template) = record.template else {
+            // §4.3 — a template-less face with any other cut count stays one n-gon.
+            if record.cut_count == 2 {
+                self.resplit_strip_face(record, layer, guard_layer, params.cuts, geom);
+            }
+            return;
+        };
+        let enabled = match template {
+            Template::TriOneEdge | Template::QuadOneEdge => params.use_single_edge,
+            Template::TriFill | Template::QuadFill => params.use_grid_fill,
+            _ => true,
+        };
+        // §7.0.3 — an earlier face's connects and cuts can have altered this rim. The
+        // pattern still runs, on whatever verts are at its positions, unless one of
+        // them is missing.
+        let cuts = params.cuts as usize;
+        if !enabled || self.face_len(record.face) < template.corners_needed(cuts) {
             return;
         }
 
-        // §7.0.3 — the pair list is re-derived here, from the ring that exists at
-        // *this* moment, never snapshotted once the cuts are in. Walk the loop
-        // cycle once, recording each corner's vert and whether it is a
-        // freshly-inserted midpoint, in cyclic order (§4.1).
-        let mut ring: SmallVec<[(VertexKey, bool); 12]> = SmallVec::new();
-        let mut it = self.face_loops(face);
-        let mut has_anchor = false;
-        let mut re_inflated = false;
-        while let Some(l) = it.next(self) {
-            let v = self.loops.get(l).vertex;
-            let is_mid = self.vert_op_flag_test(layer, v, MIDPOINT);
-            has_anchor |= v == record.anchor;
-            re_inflated |= self.vert_op_flag_test(layer, v, PASS_THREE_VERT);
-            ring.push((v, is_mid));
-        }
-
-        let cut_count = ring.iter().filter(|(_, m)| *m).count();
-        let corner_count = ring.len() - cut_count; // original (non-midpoint) corners
-
-        // §7.0.3 — abandonment, second half, and it is *not* redundant. The
-        // length test alone would be, if corner counts only ever fell: a carved
-        // face's fragments are both strictly smaller than their parent. But two
-        // templates (§5.2.2's inner vert and §5.4's grid centre) split an edge in
-        // pass **three**, on the chord their own first connect just laid — and
-        // that chord's carrier can be a *pending* face, which is thereby carved
-        // and then handed a corner back by the very vert the split mints. Such a
-        // face lands exactly back on the length it was recorded with, carrying a
-        // ring the pattern was never matched for.
-        //
-        // `re_inflated` is what closes that channel, and it is the only clause
-        // that closes it *soundly*: the census counts only pass-two midpoints, so
-        // the re-inflating vert reads as an original corner and the census passes;
-        // the anchor clause depends on *which* corner the carve happened to peel,
-        // which is an artefact of the victim's stored ring start (§4.2 says the
-        // dispatcher must not depend on that), so the same configuration wound the
-        // other way slips through it. The pass-three tag asks the question
-        // directly — "is a vert no pass-two cut minted sitting on my ring?" — and
-        // is winding-independent. All four clauses are cheap; the ring walk above
-        // is happening anyway.
-        if cut_count != record.cut_count
-            || corner_count != record.pre_len
-            || !has_anchor
-            || re_inflated
-        {
-            return;
-        }
-
-        // §9.3 — `use_only_quads` gates the *pattern*, not the record: the face
-        // keeps the re-split mark the dispatch scan stamped on it (§4.4) and
-        // simply keeps its midpoints as flat rim corners.
-        if params.use_only_quads && corner_count != 4 {
-            return;
-        }
-
-        if let Some(corner) = Self::corner_template_rim(&ring, corner_count, cut_count, &params) {
-            self.quad_two_adjacent_cut(corner, layer, placement, geom);
-            return;
-        }
-
-        match (corner_count, cut_count) {
-            (3, 1) => {
-                if params.use_single_edge {
-                    self.tri_one_cut(&ring);
-                }
+        let rim = &self.rim_after(record.face, record.anchor);
+        match template {
+            Template::TriOneEdge => self.tri_one_edge_fan(rim, cuts),
+            Template::TriFill => self.tri_lattice_fill(rim, cuts, layer, placement, geom),
+            Template::QuadOneEdge => self.quad_one_edge_fan(rim, cuts),
+            Template::QuadInnerVert => {
+                self.quad_two_adjacent_inner_vert(rim, cuts, layer, placement, geom)
             }
-            (3, 3) => {
-                if params.use_grid_fill {
-                    self.tri_lattice_fill(&ring, 1, layer, placement, geom);
-                }
-            }
-            (4, 1) => {
-                if params.use_single_edge {
-                    self.quad_one_cut(&ring);
-                }
-            }
-            (4, 3) => {
-                // §5.3 — quad, three edges cut. The two corner triangles plus a
-                // pentagon-diagonal cut; no gating flag (neither one-cut nor
-                // all-cut).
-                self.quad_three_cut(&ring);
-            }
-            (4, 4) => {
-                if params.use_grid_fill {
-                    self.quad_grid_fill(&ring, 1, layer, placement, geom);
-                }
-            }
-            // §4.3 / §7.1 — a two-cut face that no corner template claimed is the
-            // generic strip's, whatever its size: the two-opposite-edge quad, the
-            // `STRAIGHT_CUT` two-adjacent quad, the two-edge triangle, the two-edge
-            // n-gon.
-            //
-            // §4.3.1 is enforced upstream, in the dispatch scan, which refuses to
-            // *record* a flat-cornered face no template claimed — so a guarded
-            // face never reaches pass three at all (and carries no re-split mark).
-            (_, 2) => {
-                debug_assert!(
-                    !self.face_op_flag_test(guard_layer, face, FLAT_CORNER),
-                    "a guarded template-less face is never recorded (§4.3.1)"
-                );
-                self.two_edge_strip(face, &ring, geom);
-            }
-            // §4.3 — the fallback is *not* a catch-all. A template-less face with
-            // any other cut count (a one-cut or three-cut n-gon, say) is never
-            // re-split: it keeps its rim cut verts as flat corners and stays one
-            // larger n-gon.
-            _ => {}
+            Template::QuadPath => self.quad_two_adjacent_path(rim, cuts),
+            Template::QuadFan => self.quad_two_adjacent_fan(rim, cuts),
+            Template::QuadThreeEdges => self.quad_three_edge_template(rim, cuts),
+            Template::QuadFill => self.quad_grid_fill(rim, cuts, layer, placement, geom),
         }
     }
 
-    /// Rotate `ring` so the first entry is a midpoint corner, returning the
-    /// rotated vertex sequence and the per-position midpoint mask. The §4.2
-    /// dispatch is rotation-agnostic; this normalises the start corner so each
-    /// pattern can be phrased against a fixed layout.
-    fn rotate_to_first_midpoint(ring: &[(VertexKey, bool)]) -> (SmallVec<[VertexKey; 12]>, usize) {
-        let start = ring.iter().position(|(_, m)| *m).expect("at least one cut");
-        let n = ring.len();
-        let mut verts: SmallVec<[VertexKey; 12]> = SmallVec::new();
-        for i in 0..n {
-            verts.push(ring[(start + i) % n].0);
+    /// §7.0.3 — the corners of `face` as it is now, numbered as the templates read
+    /// them: from the one after `anchor`, or from the face's first corner when
+    /// `anchor` is no longer on it.
+    fn rim_after(&self, face: FaceKey, anchor: VertexKey) -> SmallVec<[VertexKey; 12]> {
+        let mut rim: SmallVec<[VertexKey; 12]> = SmallVec::new();
+        let mut it = self.face_loops(face);
+        while let Some(l) = it.next(self) {
+            rim.push(self.loops.get(l).vertex);
         }
-        (verts, start)
+        if let Some(index) = rim.iter().position(|&vert| vert == anchor) {
+            rim.rotate_left(index + 1);
+        }
+        rim
     }
 
     /// §7.0 — the face a template connect targets: the one with the **fewest
@@ -1339,19 +1236,6 @@ impl LoopMesh {
         self.face_split(target, a, b)
     }
 
-    /// §6.1 — triangle, one edge cut. Cycle is `v0, m, v1, v2`; connect the
-    /// midpoint `m` to the opposite apex `v2`. 1 tri -> 2 tris.
-    fn tri_one_cut(&mut self, ring: &[(VertexKey, bool)]) {
-        let (v, _) = Self::rotate_to_first_midpoint(ring);
-        // After rotation: v[0] = m, v[1] = v1, v[2] = v2, v[3] = v0. The apex
-        // opposite the cut edge {v0,v1} is v[2].
-        let (m, apex) = (v[0], v[2]);
-        // §1 / §6.1 Output-slot note: the apex-connect edge and the fragment
-        // faces are *not* inner; only the rim midpoint (recorded in §3) is. The
-        // face's geom.out re-split mark was stamped by the dispatch scan.
-        self.template_connect(m, apex);
-    }
-
     /// §7.1 / §9.5.3.3 — **the** generic two-edge strip: the operator's one and
     /// only fallback, for every template-less face with exactly two cut edges, at
     /// every face size and every `cuts`. Its `cuts = 1` instances are the cases
@@ -1390,8 +1274,7 @@ impl LoopMesh {
     /// so is sampling one pair and generalising (§7.1.2 / §7.1.3).
     ///
     /// Caller obligations, all settled before the call: the §4.3.1 flat-corner
-    /// guard, the §7.0.3 abandonment gate, and the dispatch that establishes this
-    /// face is template-less with `cut_count = 2`.
+    /// guard, and [`Self::resplit_strip_face`]'s checks on the rim.
     fn two_edge_strip(
         &mut self,
         face: FaceKey,
@@ -1480,10 +1363,7 @@ impl LoopMesh {
     /// Locate the two contiguous cut-vert runs of a two-cut face on its post-cut
     /// `rim`, in loop order from an original corner.
     ///
-    /// `None` when the rim carries anything other than exactly two runs (an
-    /// all-cut-vert ring has no corner to root at, and a ring pass three has
-    /// carved may hold any number of runs — §7.0.3's abandonment gate is what
-    /// decides such a face, so this is not an invariant to assert on).
+    /// `None` when the rim carries anything other than exactly two runs.
     fn two_cut_runs(rim: &[(VertexKey, bool)]) -> Option<TwoCutRuns> {
         let n = rim.len();
         let start = rim.iter().position(|(_, is_cut)| !*is_cut)?;
@@ -1515,84 +1395,23 @@ impl LoopMesh {
         Some(TwoCutRuns { run_a, run_b })
     }
 
-    /// §5.2 / §9.5.3.6 — the rim of a face a `quad_corner_type` template claims: a
-    /// quad with two **adjacent** edges cut, under any type but `STRAIGHT_CUT`.
-    /// `None` leaves a two-cut face to the strip (§7.1), the opposite-edge quad
-    /// included. No such template is guarded (§4.3.1 bites the fallback only).
-    fn corner_template_rim<'a>(
-        rim: &'a [(VertexKey, bool)],
-        corner_count: usize,
-        cut_side_count: usize,
-        params: &SubdivideParams,
-    ) -> Option<CornerCutRim<'a>> {
-        if (corner_count, cut_side_count) != (4, 2)
-            || params.quad_corner_type == QuadCornerType::StraightCut
-        {
-            return None;
-        }
-        CornerCutRim::new(rim, params.cuts as usize)
-    }
-
-    /// §5.1 — quad, one edge cut. Cycle is `v0, m, v1, v2, v3`; connect `m` into
-    /// the interior to the two opposite corners `v3` and `v2`. 1 quad -> 3
-    /// triangular fragments.
-    fn quad_one_cut(&mut self, ring: &[(VertexKey, bool)]) {
-        let (v, _) = Self::rotate_to_first_midpoint(ring);
-        // v = [m, v1, v2, v3, v0]. The cut edge was {v0, v1}; the two interior
-        // targets are v3 = v[3] and v2 = v[2].
-        let (m, v2, v3) = (v[0], v[2], v[3]);
-        // m -> v3 peels {v0, m, v3}; m -> v2 splits the remaining quad
-        // {m, v1, v2, v3}. Both go through the §7.0 primitive: neither pair is
-        // guaranteed to be carried by the dispatched face alone (a neighbour
-        // sharing two edges can carry it too, §7.1), and the fewest-corners rule
-        // decides. Either can also be dropped outright (§7.0.2), leaving the face
-        // with fewer than three fragments — which is correct, not a failure.
-        //
-        // §1 / §5.1 Output-slot note: the two connecting edges (m->v3, m->v2) and
-        // the three fragments are *not* inner; only the rim midpoint (recorded in
-        // §3) is. The face's geom.out re-split mark was stamped by the dispatch
-        // scan and stands whatever these connects do.
-        self.template_connect(m, v3);
-        self.template_connect(m, v2);
-    }
-
-    /// §9.5.3.6 — quad, two **adjacent** edges cut, at any cut count: lay the
-    /// template `quad_corner_type` chooses. `STRAIGHT_CUT` chooses none and is the
-    /// strip's (§7.1).
-    ///
-    /// The three are non-grid patterns (§1): no connect and no piece is inner, and
-    /// the dispatch scan has stamped the face's re-split mark. Every connect is
-    /// targeted per §7.0, so one can land in a neighbour or nowhere.
-    fn quad_two_adjacent_cut(
-        &mut self,
-        corner: CornerCutRim<'_>,
-        layer: crate::op_flags::VertOpFlagLayer,
-        placement: &mut Placement,
-        geom: &mut GeomRecorder,
-    ) {
-        match placement.params.quad_corner_type {
-            QuadCornerType::InnerVert => {
-                self.quad_two_adjacent_inner_vert(corner, layer, placement, geom)
-            }
-            QuadCornerType::Path => self.quad_two_adjacent_path(corner),
-            QuadCornerType::Fan => self.quad_two_adjacent_fan(corner),
-            QuadCornerType::StraightCut => {}
-        }
-    }
-
     /// §9.5.3.6, `INNERVERT` — join each pair of cuts, from the one nearest the
     /// shared corner outward, cut each join at its middle (`c_i`), and chain the
     /// inner verts to the far corner. 1 quad -> `2N + 1` pieces.
+    ///
+    /// The three corner types are non-grid patterns (§1): no connect and no piece is
+    /// inner.
     fn quad_two_adjacent_inner_vert(
         &mut self,
-        corner: CornerCutRim<'_>,
+        rim: &[VertexKey],
+        cuts: usize,
         layer: crate::op_flags::VertOpFlagLayer,
         placement: &mut Placement,
         geom: &mut GeomRecorder,
     ) {
         let mut nearer_inner: Option<VertexKey> = None;
-        for index in (1..=corner.cuts).rev() {
-            let (first, second) = corner.pair(index);
+        for index in (1..=cuts).rev() {
+            let (first, second) = Self::corner_cut_pair(rim, cuts, index);
             // §7.0.2 — a refused join leaves no edge to hang the inner vert on, and
             // ends the pattern. It is reachable: a face filled earlier can hold the
             // two cuts as neighbours in a smaller piece.
@@ -1600,10 +1419,9 @@ impl LoopMesh {
                 return;
             };
             let (inner, _half) = self.edge_split(across, first, 0.5);
-            // §7.0.3 — the split adds a flat corner to *every* face on the edge, and
-            // one of them can be a face whose own template is still pending (the
-            // carrier search is not confined to this quad). The tag lets that face
-            // see the re-inflation for what it is.
+            // The split adds a corner to *every* face on the edge, and one of them can
+            // be a strip face still waiting: the carrier search is not confined to this
+            // quad (§7.0.1).
             self.vert_op_flag_set(layer, inner, PASS_THREE_VERT);
             // §9.0 — displaced from the rim verts the edge joins, which the end of
             // pass two has already moved.
@@ -1620,91 +1438,36 @@ impl LoopMesh {
             nearer_inner = Some(inner);
         }
         if let Some(farthest) = nearer_inner {
-            self.template_connect(farthest, corner.v3());
+            self.template_connect(farthest, rim[2 * cuts + 2]);
         }
     }
 
     /// §9.5.3.6, `PATH` — join each pair of cuts, from the one farthest from the
     /// shared corner inward, then cut `v0`→`v2`. 1 quad -> `N + 2` pieces.
-    fn quad_two_adjacent_path(&mut self, corner: CornerCutRim<'_>) {
-        for index in 1..=corner.cuts {
-            let (first, second) = corner.pair(index);
+    fn quad_two_adjacent_path(&mut self, rim: &[VertexKey], cuts: usize) {
+        for index in 1..=cuts {
+            let (first, second) = Self::corner_cut_pair(rim, cuts, index);
             self.template_connect(first, second);
         }
-        self.template_connect(corner.v0(), corner.v2());
+        let (v0, v2) = (rim[2 * cuts + 3], rim[2 * cuts + 1]);
+        self.template_connect(v0, v2);
     }
 
     /// §9.5.3.6, `FAN` — spoke every cut to the far corner, a pair at a time, from
     /// the pair farthest from the shared corner inward. 1 quad -> `2N + 1` pieces,
     /// of which one keeps the shared corner.
-    fn quad_two_adjacent_fan(&mut self, corner: CornerCutRim<'_>) {
-        let far = corner.v3();
-        for index in 1..=corner.cuts {
-            let (first, second) = corner.pair(index);
-            self.template_connect(first, far);
-            self.template_connect(second, far);
+    fn quad_two_adjacent_fan(&mut self, rim: &[VertexKey], cuts: usize) {
+        let v3 = rim[2 * cuts + 2];
+        for index in 1..=cuts {
+            let (first, second) = Self::corner_cut_pair(rim, cuts, index);
+            self.template_connect(first, v3);
+            self.template_connect(second, v3);
         }
     }
 
-    /// §5.3 — quad, three edges cut. Three of the four edges carry a midpoint
-    /// (`m01`, `m12`, `m23`; edge `{v3,v0}` uncut). After the §3 insertion the
-    /// loop cycle is a heptagon `v0, m01, v1, m12, v2, m23, v3` with the three
-    /// midpoints two apart on the cut side and the uncut edge spanning `v3→v0`.
-    ///
-    /// The pattern peels the two corner triangles flanking the *middle*
-    /// midpoint `m12` (`m12`→`m01` and `m12`→`m23`), then splits the remaining
-    /// pentagon `{v0, m01, m12, m23, v3}` along its `m01`→`m23` diagonal. The
-    /// result is three triangles (`{m01,v1,m12}`, `{m12,v2,m23}`,
-    /// `{m01,m12,m23}`) plus one quad (`{v0,m01,m23,v3}`). No inner vert.
-    /// 1 quad -> 4 fragments.
-    fn quad_three_cut(&mut self, ring: &[(VertexKey, bool)]) {
-        let n = ring.len(); // 7
-        let mids: SmallVec<[usize; 3]> = ring
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, m))| *m)
-            .map(|(i, _)| i)
-            .collect();
-        debug_assert_eq!(mids.len(), 3, "three-cut quad has exactly three midpoints");
-
-        // The middle midpoint is the one with a midpoint two corners away on
-        // *both* sides (the other two are the "end" midpoints, each adjacent to
-        // the uncut edge). Identify it, then name the three in cut order.
-        //
-        // §7.0.2 / §7.0.3 — the search can come up empty on a ring the abandonment
-        // gate let through but whose midpoint *spacing* no longer matches the
-        // template's, so it is not an invariant to assert on: laying nothing is
-        // the specified outcome, and this operator must not panic on a reachable
-        // configuration.
-        let is_mid = |i: usize| ring[i % n].1;
-        let Some(&middle) = mids
-            .iter()
-            .find(|&&i| is_mid((i + 2) % n) && is_mid((i + n - 2) % n))
-        else {
-            return;
-        };
-
-        let m12 = ring[middle].0;
-        let m01 = ring[(middle + n - 2) % n].0; // end midpoint trailing m12
-        let m23 = ring[(middle + 2) % n].0; // end midpoint leading m12
-
-        // The §5.3 pair list, verbatim and in order — note the middle midpoint
-        // `m12` is named *second* in both of the pairs it appears in, and the
-        // endpoint order is normative (§7.0.1).
-        //
-        // m01 -> m12 peels the corner triangle {m01, v1, m12}.
-        self.template_connect(m01, m12);
-        // m23 -> m12 peels the corner triangle {m12, v2, m23}.
-        self.template_connect(m23, m12);
-        // m01 -> m23 splits the remaining pentagon {v0, m01, m12, m23, v3} into
-        // the centre triangle {m01, m12, m23} and the quad {v0, m01, m23, v3}.
-        // Each pair is routed by §7.0 in its own right; one resolving into a
-        // neighbour (or nowhere) does not stop the others.
-        //
-        // §1 — the three-edge quad is *not* a grid fill (§1 lists §5.3 among the
-        // non-grid patterns): its three connecting edges and four fragments are
-        // not inner; only the three rim midpoints (recorded in §3) are.
-        self.template_connect(m01, m23);
+    /// §9.5.3.6 — `p_i` and the cut it pairs with, `q_{N+1-i}`.
+    fn corner_cut_pair(rim: &[VertexKey], cuts: usize, index: usize) -> (VertexKey, VertexKey) {
+        (rim[index - 1], rim[2 * cuts + 1 - index])
     }
 
     // ---- Multi-cut (`cuts >= 2`, §3.3 / §9.5) ----------------------------
@@ -1713,9 +1476,8 @@ impl LoopMesh {
     /// each cut edge (§3.3, crack-free / shared-once on interior edges), then
     /// fills each touched face with its §9.5 lattice: the fully-cut quad
     /// `(N+1)x(N+1)` grid (§9.5.1), the fully-cut triangle lattice (§9.5.2), and
-    /// the partial-cut fans (§9.5.3). The per-face pattern is keyed on the same
-    /// `(corner count, cut-side count)` pair as the single-cut dispatch (§4.1);
-    /// `N` scales the *depth* of each pattern, not which pattern fires.
+    /// the partial-cut fans (§9.5.3). Passes one and three are the single-cut
+    /// path's: `N` scales the *depth* of each pattern, not which pattern fires.
     fn subdivide_edges_multicut(
         &mut self,
         edges: &[EdgeKey],
@@ -1778,7 +1540,7 @@ impl LoopMesh {
         // ---- Pass three: apply the recorded §9.5 patterns, last-recorded-first
         // (§4.4 / §7.0.3(a)). ----
         for record in records.iter().rev() {
-            self.resplit_face_multicut(
+            self.resplit_face(
                 record,
                 midpoint_layer,
                 guard_layer,
@@ -1794,54 +1556,10 @@ impl LoopMesh {
         SubdivideResult::Ran(geom.geom)
     }
 
-    /// Decompose a touched face's post-§3.3 rim — `(vert, is_cut_vert)` in loop
-    /// order — into its original corners and, for each side, the ordered midpoint
-    /// run between consecutive corners (in face-traversal order). A side with an
-    /// empty run was not cut. The §9.5.3 fans and the three-edge quad index these; the
-    /// fills and the §7.1 strip read the rim directly.
-    ///
-    /// `None` for an all-midpoint ring, which has no corner to rotate to. That is
-    /// not an invariant to assert on: pass three's own surgery can leave a face
-    /// with a ring the dispatcher never saw (§7.0.3), and the abandonment gate —
-    /// which consumes this decomposition — is what decides such a face lays
-    /// nothing. Panicking here would turn a specified no-op into a crash.
-    fn corners_and_sides(
-        rim: &[(VertexKey, bool)],
-    ) -> Option<(Vec<VertexKey>, Vec<Vec<VertexKey>>)> {
-        // Rotate so the rim starts at an original corner.
-        let start = rim.iter().position(|(_, m)| !*m)?;
-        let n = rim.len();
-
-        let mut corners: Vec<VertexKey> = Vec::new();
-        let mut sides: Vec<Vec<VertexKey>> = Vec::new();
-        let mut current_run: Vec<VertexKey> = Vec::new();
-        for i in 0..n {
-            let (v, is_mid) = rim[(start + i) % n];
-            if is_mid {
-                current_run.push(v);
-            } else {
-                if !corners.is_empty() {
-                    sides.push(std::mem::take(&mut current_run));
-                }
-                corners.push(v);
-            }
-        }
-        // The trailing run closes the cycle back to corners[0].
-        sides.push(std::mem::take(&mut current_run));
-        debug_assert_eq!(sides.len(), corners.len());
-        Some((corners, sides))
-    }
-
-    /// §7.0.3 — the abandonment gate's reading of a re-derived rim, taken in one
-    /// allocation-free walk rooted at an original corner: how many original
-    /// corners the ring carries, how many contiguous cut-vert runs, whether every
-    /// run is exactly `cuts` long, and whether the recorded anchor is still a
-    /// corner.
-    ///
-    /// `None` for an all-cut-vert ring — no corner to root at. That is not an
-    /// invariant to assert on: pass three's own surgery can leave a face with a
-    /// ring the dispatcher never saw, and the gate is what decides such a face
-    /// lays nothing.
+    /// Count a strip face's rim in one allocation-free walk rooted at an original
+    /// corner: how many original corners it carries, how many contiguous cut-vert
+    /// runs, whether every run is exactly `cuts` long, and whether the recorded
+    /// anchor is still a corner. `None` for an all-cut-vert rim.
     fn rim_census(rim: &[(VertexKey, bool)], anchor: VertexKey, cuts: usize) -> Option<RimCensus> {
         let n = rim.len();
         let start = rim.iter().position(|(_, is_cut)| !*is_cut)?;
@@ -1877,137 +1595,48 @@ impl LoopMesh {
         Some(census)
     }
 
-    fn resplit_face_multicut(
+    /// §7.1 / §9.5.3.3 — re-split a two-cut face that no template claimed: the
+    /// two-opposite-edge quad, the `STRAIGHT_CUT` two-adjacent quad, the two-edge
+    /// triangle, the two-edge n-gon. It lays nothing on a rim that pass three has
+    /// changed.
+    fn resplit_strip_face(
         &mut self,
         record: &FaceRecord,
         layer: crate::op_flags::VertOpFlagLayer,
         guard_layer: crate::op_flags::FaceOpFlagLayer,
-        placement: &mut Placement,
+        cuts: u32,
         geom: &mut GeomRecorder,
     ) {
         let face = record.face;
-        let params = placement.params;
-        let cuts = params.cuts;
-
-        // §7.0.3 / §7.1 — abandonment, on the same three clauses as the single-cut
-        // path, and settled in full *before* anything reads the ring's shape. A
-        // lattice face is exposed to carving exactly as a template face is: it
-        // shares the reverse apply order, and the carrier search ranges over the
-        // whole mesh, so an earlier-applied connect can have carved it before its
-        // turn — and a pass-three inner vert can then re-inflate it back to the
-        // recorded length. Every unwrap and every fixed index below is only sound
-        // on a ring that survived this gate.
+        debug_assert!(
+            !self.face_op_flag_test(guard_layer, face, FLAT_CORNER),
+            "a guarded template-less face is never recorded (§4.3.1)"
+        );
         if self.face_len(face) != record.expected_len(cuts) {
             return;
         }
 
         let mut rim: SmallVec<[(VertexKey, bool); 12]> = SmallVec::new();
-        let mut re_inflated = false;
         let mut it = self.face_loops(face);
         while let Some(l) = it.next(self) {
             let v = self.loops.get(l).vertex;
-            re_inflated |= self.vert_op_flag_test(layer, v, PASS_THREE_VERT);
+            if self.vert_op_flag_test(layer, v, PASS_THREE_VERT) {
+                return;
+            }
             rim.push((v, self.vert_op_flag_test(layer, v, MIDPOINT)));
         }
-        if re_inflated {
-            return;
-        }
 
-        // §7.0.3's strict census: the cut verts must sit in exactly `cut_count`
-        // contiguous runs of exactly `cuts`, on a ring of `pre_len` original
-        // corners still carrying the recorded anchor. Anything else is a ring the
-        // pattern was never matched for. It is read straight off the rim, so the
-        // strip — which reads its two runs off the rim as well — never pays for
-        // the decomposition into sides, which only the §9.5.3 fans and the
-        // three-edge quad use.
-        //
-        // §7.1 exempts a *fallback* record from the anchor clause — it locates its
-        // runs on the re-derived ring, never by rotating to an anchor, so the
-        // anchor is not a thing it depends on. loopmesh keeps the clause on that
-        // path too (the record carries an anchor regardless): it is the strictly
-        // stronger test, and any ring it rejects has already lost a corner the
-        // scan saw, which the length and census clauses reject anyway.
+        // §7.1 gives a strip face no anchor. The check stays because it rejects nothing
+        // the others pass: a rim that lost a corner is shorter or has an inner vert.
         let Some(census) = Self::rim_census(&rim, record.anchor, cuts as usize) else {
             return;
         };
-        if census.corner_count != record.pre_len
-            || census.run_count != record.cut_count
-            || !census.runs_uniform
-            || !census.has_anchor
+        if census.corner_count == record.pre_len
+            && census.run_count == record.cut_count
+            && census.runs_uniform
+            && census.has_anchor
         {
-            return;
-        }
-
-        // §9.3 — `use_only_quads` gates the *pattern*, not the record (§4.4): the
-        // face keeps its re-split mark and its rim cut verts, and stays flat.
-        if params.use_only_quads && census.corner_count != 4 {
-            return;
-        }
-
-        if let Some(corner) =
-            Self::corner_template_rim(&rim, census.corner_count, census.run_count, &params)
-        {
-            self.quad_two_adjacent_cut(corner, layer, placement, geom);
-            return;
-        }
-
-        match (census.corner_count, census.run_count) {
-            (_, 2) => {
-                // §9.5.3.3 / §7.1 — the generic two-edge strip at `cuts = N`, and
-                // the same code path as at `cuts = 1`: it is face-size agnostic
-                // and `N`-agnostic, zipping the two runs outside-in into `N`
-                // connects and `N + 1` fragments (fewer by however many §7.1.1's
-                // per-pair precondition drops — the drops need not agree).
-                //
-                // §9.5.3.5 pins the guard as `cuts`-independent — it reads the
-                // *input* edge directions — so a face the dispatch scan refused to
-                // record at `cuts = 1` is refused at every `N`.
-                debug_assert!(
-                    !self.face_op_flag_test(guard_layer, face, FLAT_CORNER),
-                    "a guarded template-less face is never recorded (§4.3.1)"
-                );
-                self.two_edge_strip(face, &rim, geom);
-                return;
-            }
-            (4, 4) => {
-                if params.use_grid_fill {
-                    self.quad_grid_fill(&rim, cuts as usize, layer, placement, geom);
-                }
-                return;
-            }
-            (3, 3) => {
-                if params.use_grid_fill {
-                    self.tri_lattice_fill(&rim, cuts as usize, layer, placement, geom);
-                }
-                return;
-            }
-            _ => {}
-        }
-
-        let Some((corners, sides)) = Self::corners_and_sides(&rim) else {
-            debug_assert!(false, "the census already found a corner to root at");
-            return;
-        };
-
-        let n = cuts as usize;
-        match (census.corner_count, census.run_count) {
-            (4, 1) => {
-                if params.use_single_edge {
-                    self.quad_one_edge_fan(&corners, &sides, n);
-                }
-            }
-            (3, 1) => {
-                if params.use_single_edge {
-                    self.tri_one_edge_fan(&corners, &sides);
-                }
-            }
-            (4, 3) => {
-                self.quad_three_edge_template(&corners, &sides, n);
-            }
-            // Every remaining template-less cut count — an n-gon with one, three,
-            // or more cut edges — is never re-split at any N (§4.3). These faces
-            // keep their §3.3 rim cut verts and stay flat.
-            _ => {}
+            self.two_edge_strip(face, &rim, geom);
         }
     }
 
@@ -2051,9 +1680,8 @@ impl LoopMesh {
         let cuts = interior.len();
         for (done, slot) in interior.iter_mut().enumerate() {
             let (node, piece) = self.edge_split(bar, near, 1.0 / (cuts - done + 1) as f32);
-            // §7.0.3 — the cut adds a flat corner to every face on the bar, and
-            // the bar's carrier can be a *pending* face rather than a fragment of
-            // this one. The tag lets that face's abandonment gate see it.
+            // The cut adds a corner to every face on the bar, and one of them can be
+            // a strip face still waiting (§7.0.1).
             self.vert_op_flag_set(layer, node, PASS_THREE_VERT);
             geom.record_inner_vert(node);
             geom.record_inner_edge(self, piece);
@@ -2068,7 +1696,7 @@ impl LoopMesh {
     }
 
     /// §5.4 / §9.5.1 — fully-cut quad, the `(N+1)x(N+1)` grid, whose `N = 1` case
-    /// is the "plus" split. `rim` is the face's post-cut loop cycle.
+    /// is the "plus" split.
     ///
     /// The fill is the guide's sequence of connects and edge cuts. Data on the
     /// nodes, the cell that keeps the face's handle and the creation order all
@@ -2076,16 +1704,14 @@ impl LoopMesh {
     /// endpoints within one is free.
     fn quad_grid_fill(
         &mut self,
-        rim: &[(VertexKey, bool)],
+        rim: &[VertexKey],
         cuts: usize,
         layer: crate::op_flags::VertOpFlagLayer,
         placement: &mut Placement,
         geom: &mut GeomRecorder,
     ) {
-        let Some(root) = rim.iter().position(|(_, is_cut)| !*is_cut) else {
-            return;
-        };
-        let rim_at = |step: usize| Some(rim[(root + step) % rim.len()].0);
+        // §7.0.3 — only `c0`, which no connect names, can be missing.
+        let at = |position: usize| rim.get(position).copied();
 
         // Node `g[i][j]` is at `i * stride + j`: `i` counts from the side c3-c0
         // to the side c1-c2, `j` from the side c0-c1 to the side c2-c3.
@@ -2093,11 +1719,11 @@ impl LoopMesh {
         let stride = cuts + 2;
         let mut nodes: SmallVec<[Option<VertexKey>; 25]> =
             SmallVec::from_elem(None, stride * stride);
-        for step in 0..span {
-            nodes[step * stride] = rim_at(step);
-            nodes[span * stride + step] = rim_at(span + step);
-            nodes[(span - step) * stride + span] = rim_at(2 * span + step);
-            nodes[span - step] = rim_at(3 * span + step);
+        for step in 1..=span {
+            nodes[step * stride] = at(step - 1);
+            nodes[span * stride + step] = at(cuts + step);
+            nodes[(span - step) * stride + span] = at(2 * cuts + 1 + step);
+            nodes[span - step] = at(3 * cuts + 2 + step);
         }
 
         for column in 1..=cuts {
@@ -2119,16 +1745,13 @@ impl LoopMesh {
     /// connects and edge cuts (see [`Self::quad_grid_fill`]).
     fn tri_lattice_fill(
         &mut self,
-        rim: &[(VertexKey, bool)],
+        rim: &[VertexKey],
         cuts: usize,
         layer: crate::op_flags::VertOpFlagLayer,
         placement: &mut Placement,
         geom: &mut GeomRecorder,
     ) {
-        let Some(root) = rim.iter().position(|(_, is_cut)| !*is_cut) else {
-            return;
-        };
-        let rim_at = |step: usize| Some(rim[(root + step) % rim.len()].0);
+        let at = |position: usize| rim.get(position).copied();
 
         // Node `t[i][j]` is at `row_start(i) + j`: row 0 is c2, row `N + 1` the
         // side c0-c1, and `j` counts from the side c2-c0 to the side c1-c2.
@@ -2136,10 +1759,10 @@ impl LoopMesh {
         let row_start = |row: usize| row * (row + 1) / 2;
         let mut nodes: SmallVec<[Option<VertexKey>; 15]> =
             SmallVec::from_elem(None, row_start(span + 1));
-        for step in 0..span {
-            nodes[row_start(span) + step] = rim_at(step);
-            nodes[row_start(span - step) + span - step] = rim_at(span + step);
-            nodes[row_start(step)] = rim_at(2 * span + step);
+        for step in 1..=span {
+            nodes[row_start(span) + step] = at(step - 1);
+            nodes[row_start(span - step) + span - step] = at(cuts + step);
+            nodes[row_start(step)] = at(2 * cuts + 1 + step);
         }
 
         // A refused bar ends the fill, unlike on the quad.
@@ -2168,50 +1791,38 @@ impl LoopMesh {
     /// tests deliberately overlap on the median vert (`2i == N + 1`, which exists
     /// iff `N` is odd), which therefore double-hubs. Fragments are hence
     /// `N + 1 + [N odd]`, not `N + 1`: 3/3/5/5/7 at `N = 1..5`.
-    fn quad_one_edge_fan(&mut self, corners: &[VertexKey], sides: &[Vec<VertexKey>], n: usize) {
-        let cut = sides
-            .iter()
-            .position(|s| !s.is_empty())
-            .expect("one cut side");
-        // Rotate corners so the cut side is corners[0]->corners[1].
-        let v0 = corners[cut];
-        let v1 = corners[(cut + 1) % 4];
-        let v2 = corners[(cut + 2) % 4];
-        let v3 = corners[(cut + 3) % 4];
-        let run = &sides[cut];
-        let _ = (v0, v1);
+    fn quad_one_edge_fan(&mut self, rim: &[VertexKey], cuts: usize) {
+        let (v2, v3) = (rim[cuts + 1], rim[cuts + 2]);
 
         // §9.5.3.1 half-split rule. `position` is 1-based along the run from v0
         // toward v1; the `<=` / `>=` pair is not a partition — it overlaps on the
-        // median (2*position == n + 1), which lays *both* connects.
+        // median (2*position == cuts + 1), which lays *both* connects.
         //
         // §1 / §5.1 Output-slot note: the one-edge fan is non-grid — its
         // connecting edges and fragments are *not* inner; only the rim midpoints
         // (recorded in §3) are. The face's re-split mark was stamped by the
         // dispatch scan and does not depend on a spoke having landed.
-        for (zero_based, &m) in run.iter().enumerate() {
-            let position = zero_based + 1;
-            if 2 * position <= n + 1 {
+        for position in 1..=cuts {
+            let m = rim[position - 1];
+            if 2 * position <= cuts + 1 {
                 self.template_connect(m, v3);
             }
-            if 2 * position >= n + 1 {
+            if 2 * position >= cuts + 1 {
                 self.template_connect(m, v2);
             }
         }
     }
 
-    /// §9.5.3.4 — three-edge quad, the dedicated template at `cuts = N`. `corners`
-    /// is the quad's four corners in loop order and `sides[k]` the cut-vert run on
-    /// `corners[k] -> corners[k+1]`; exactly one side is empty (the uncut edge).
+    /// §5.3 / §9.5.3.4 — three-edge quad, the dedicated template at `cuts = N`.
     /// Naming the uncut edge `{v3, v0}`, the three runs are `a` (on `{v0,v1}`),
     /// `b` (the **middle** run, on `{v1,v2}`, the edge flanked by the other two)
     /// and `c` (on `{v2,v3}`), each in loop order.
     ///
-    /// Two passes, both laying ordinary §7.0 connects:
+    /// Two passes, both laying ordinary §7.0 connects, first-named vert first:
     ///
-    /// - **fanned pass** — each middle-run vert connects outside-in into a
-    ///   *flanking run*, indexed antiparallel: `b_j -> a_{N+1-j}` when
-    ///   `2j <= N + 1`, `b_j -> c_{N+1-j}` when `2j >= N + 1`;
+    /// - **fanned pass** — each middle-run vert is joined outside-in to a
+    ///   *flanking run*, indexed antiparallel: `a_{N+1-j} -> b_j` when
+    ///   `2j <= N + 1`, `c_{N+1-j} -> b_j` when `2j >= N + 1`;
     /// - **strip pass** — the two flanking runs zip to each other from the uncut
     ///   edge inward: `a_p -> c_{N+1-p}` for `p = 1 ..= N/2 + 1`, stopping at the
     ///   innermost pair the fanned pass has not already walled off.
@@ -2232,44 +1843,25 @@ impl LoopMesh {
     /// §1 Output-slot note: a template, not a grid fill — its connecting edges and
     /// its fragments are not inner; only the `3N` rim cut verts (recorded in §3)
     /// are, and the face's re-split mark was stamped by the dispatch scan.
-    fn quad_three_edge_template(
-        &mut self,
-        corners: &[VertexKey],
-        sides: &[Vec<VertexKey>],
-        n: usize,
-    ) {
-        let uncut = sides
-            .iter()
-            .position(|side| side.is_empty())
-            .expect("the three-edge quad has exactly one uncut side");
-        // The uncut side runs corners[uncut] -> corners[uncut + 1], i.e. {v3, v0}.
-        let run_a = &sides[(uncut + 1) % 4]; // v0 -> v1
-        let run_b = &sides[(uncut + 2) % 4]; // v1 -> v2, the middle run
-        let run_c = &sides[(uncut + 3) % 4]; // v2 -> v3
-        debug_assert!(
-            run_a.len() == n && run_b.len() == n && run_c.len() == n,
-            "the abandonment census already pinned every run at `cuts` long"
-        );
+    fn quad_three_edge_template(&mut self, rim: &[VertexKey], cuts: usize) {
+        let run_a = &rim[..cuts];
+        let run_b = &rim[cuts + 1..2 * cuts + 1];
+        let run_c = &rim[2 * cuts + 2..3 * cuts + 2];
 
-        // Pass one, ascending j: the middle run fans outside-in into the flanking
-        // runs. Both arms fire on an odd N's median (2j == n + 1), the a-side
-        // connect before the c-side one.
-        for j in 1..=n {
+        // Both arms fire on an odd N's median (2j == N + 1), the a-side connect
+        // before the c-side one.
+        for j in 1..=cuts {
             let middle = run_b[j - 1];
-            if 2 * j <= n + 1 {
-                self.template_connect(middle, run_a[n - j]);
+            if 2 * j <= cuts + 1 {
+                self.template_connect(run_a[cuts - j], middle);
             }
-            if 2 * j >= n + 1 {
-                self.template_connect(middle, run_c[n - j]);
+            if 2 * j >= cuts + 1 {
+                self.template_connect(run_c[cuts - j], middle);
             }
         }
 
-        // Pass two, ascending p: the flanking runs zip to each other, from the
-        // uncut edge inward. It stops at `n / 2 + 1` rather than `n` — pass one has
-        // already separated every later pair, so those connects would find no
-        // carrier and no-op anyway (§7.0).
-        for p in 1..=(n / 2 + 1) {
-            self.template_connect(run_a[p - 1], run_c[n - p]);
+        for p in 1..=(cuts / 2 + 1) {
+            self.template_connect(run_a[p - 1], run_c[cuts - p]);
         }
     }
 
@@ -2277,19 +1869,13 @@ impl LoopMesh {
     /// off the cut edge, so there is no hub choice and no median tie-break: every
     /// one of the `N` cut verts connects to it, giving `N + 1` triangles. This is
     /// the fan whose count genuinely is `N + 1` — unlike the quad's (§9.5.3.1).
-    fn tri_one_edge_fan(&mut self, corners: &[VertexKey], sides: &[Vec<VertexKey>]) {
-        let cut = sides
-            .iter()
-            .position(|s| !s.is_empty())
-            .expect("one cut side");
-        let apex = corners[(cut + 2) % 3];
-        let run = sides[cut].clone();
-
+    fn tri_one_edge_fan(&mut self, rim: &[VertexKey], cuts: usize) {
         // §1 / §6.1 Output-slot note: the one-edge tri fan is non-grid — its
         // apex-connect edges and fragments are *not* inner; only the rim
         // midpoints (recorded in §3) are. The re-split mark was stamped by the
         // dispatch scan.
-        for m in run {
+        let apex = rim[cuts + 1];
+        for &m in &rim[..cuts] {
             self.template_connect(m, apex);
         }
     }
@@ -3569,39 +3155,6 @@ mod tests {
     }
 
     #[test]
-    fn cut_runs_adjacency_discriminator() {
-        // §5.2 / §7.1, white-box — the one test both dispatchers ask, on
-        // rims the two callers hand it. `v(i)` stands for a distinct corner and
-        // `m(i)` for a cut vert; the rim is `(vert, is_cut_vert)` in loop order.
-        let v = |i: usize| (VertexKey::from_usize(i), false);
-        let m = |i: usize| (VertexKey::from_usize(i), true);
-        let adjacent = |rim: &[(VertexKey, bool)], cuts| CornerCutRim::new(rim, cuts).is_some();
-
-        // Two-cut quad at cuts = 1: adjacent midpoints sit 2 apart, opposite 3.
-        assert!(adjacent(&[v(0), m(1), v(2), m(3), v(4), v(5)], 1));
-        assert!(!adjacent(&[v(0), m(1), v(2), v(3), m(4), v(5)], 1));
-
-        // The same rim starting on a cut vert: where the ring starts must not
-        // matter.
-        assert!(adjacent(&[m(3), v(4), v(5), v(0), m(1), v(2)], 1));
-
-        // Multi-cut runs, N = 2: the quad's two runs of two, adjacent (sharing
-        // corner v2) then opposite.
-        assert!(adjacent(
-            &[v(0), m(1), m(2), v(3), m(4), m(5), v(6), v(7)],
-            2
-        ));
-        assert!(!adjacent(
-            &[v(0), m(1), m(2), v(3), v(4), m(5), m(6), v(7)],
-            2
-        ));
-
-        // A pentagon's two cut runs, two corners apart on both arcs: neither
-        // side is adjacent, and the strip claims it either way.
-        assert!(!adjacent(&[v(0), m(1), v(2), v(3), m(4), v(5), v(6)], 1));
-    }
-
-    #[test]
     fn cuts_zero_is_noop() {
         let mut mesh = LoopMesh::new();
         let face = unit_quad(&mut mesh);
@@ -4347,89 +3900,6 @@ mod tests {
             assert_eq!(got_counts, *want_counts, "V/E/F at cuts={n}");
             assert_eq!(got_shapes, *want_shapes, "fragment shapes at cuts={n}");
         }
-    }
-
-    #[test]
-    fn multicut_quad_three_edges_cuts2_fragment_set() {
-        // §9.5.3.4 at N = 2 (even — no median double-connect). Pass one is
-        // b_1 -> a_2 and b_2 -> c_1; pass two is a_1 -> c_2 and a_2 -> c_1. The
-        // V/E/F row alone cannot catch a corner-hubbed mis-transplant of
-        // §9.5.3.1, so pin the connects and the five fragments themselves.
-        let (mesh, got_counts, shapes, [v0, v1, v2, v3], [a, b, c]) =
-            quad_three_edge_template_at(2);
-        assert_eq!(got_counts, (10, 14, 5));
-        assert_eq!(shapes, vec![3, 3, 4, 4, 4], "2 tris + 3 quads");
-
-        for (from, to, want) in [
-            (b[0], a[1], true),  // pass 1, the v1-half peel
-            (b[1], c[0], true),  // pass 1, the v2-half peel
-            (a[0], c[1], true),  // pass 2, outermost band
-            (a[1], c[0], true),  // pass 2, innermost band
-            (b[0], a[0], false), // the un-antiparallel reading
-            (b[1], c[1], false),
-            (a[0], c[0], false),
-        ] {
-            assert_eq!(
-                mesh.query_edge_exists(from, to).is_some(),
-                want,
-                "connect {:?} -> {:?}",
-                from,
-                to
-            );
-        }
-        // Nothing in this template connects to a corner: the middle run's verts
-        // reach the corners only through the rim.
-        for &m in &b {
-            for &corner in &[v0, v3] {
-                assert!(
-                    mesh.query_edge_exists(m, corner).is_none(),
-                    "the middle run never hubs on a far corner"
-                );
-            }
-        }
-
-        expect_fragments(
-            &mesh,
-            &[
-                vec![v0, a[0], c[1], v3],     // the quad against the uncut edge
-                vec![a[0], a[1], c[0], c[1]], // the strip-pass band
-                vec![a[1], v1, b[0]],         // the v1 corner triangle
-                vec![a[1], b[0], b[1], c[0]], // the middle quad (even N)
-                vec![b[1], v2, c[0]],         // the v2 corner triangle
-            ],
-        );
-    }
-
-    #[test]
-    fn multicut_quad_three_edges_cuts3_median_double_connect() {
-        // §9.5.3.4 at N = 3 (odd) — the median b_2 (2j = 4 = N + 1) fires *both*
-        // pass-one arms, connecting into each flanking run, and the fragment it
-        // carves off is the median triangle {a_2, b_2, c_2}. Drop either connect
-        // and the count falls to 6 fragments.
-        let (mesh, got_counts, shapes, [v0, v1, v2, v3], [a, b, c]) =
-            quad_three_edge_template_at(3);
-        assert_eq!(got_counts, (13, 19, 7), "N=3 is 6 connects, 7 fragments");
-        assert_eq!(shapes, vec![3, 3, 3, 4, 4, 4, 4], "3 tris + 4 quads");
-
-        let median = b[1];
-        assert!(
-            mesh.query_edge_exists(median, a[1]).is_some()
-                && mesh.query_edge_exists(median, c[1]).is_some(),
-            "the median middle-run vert connects into BOTH flanking runs"
-        );
-
-        expect_fragments(
-            &mesh,
-            &[
-                vec![v0, a[0], c[2], v3],
-                vec![a[0], a[1], c[1], c[2]], // strip-pass band, p = 1
-                vec![a[2], v1, b[0]],
-                vec![a[1], a[2], b[0], b[1]], // a-side fan band, j = 1
-                vec![a[1], b[1], c[1]],       // the median triangle
-                vec![b[1], b[2], c[0], c[1]], // c-side fan band, j = 2
-                vec![b[2], v2, c[0]],
-            ],
-        );
     }
 
     #[test]
@@ -5991,10 +5461,10 @@ mod tests {
         // chord `m01 - v2`, the tie falls to the face the fan of `m01` yields
         // first (`A`, attached to the cut edge first), and `B`'s own connect
         // therefore carves its *neighbour* down to the triangle {m01, v1, v2}.
-        // When `A`'s template finally runs, the ring it re-reads is a 3-ring its
-        // 5-ring pattern was never matched for: the template lays **nothing** —
-        // not even the `m01 - v3` chord, whose carrier at that moment would hold
-        // it on a perfectly splittable diagonal.
+        // The one-edge pattern reads `v3` from position 3, which a triangle does not
+        // have, so `A`'s template lays **nothing** — not even the `m01 - v3` chord,
+        // whose carrier at that moment would hold it on a perfectly splittable
+        // diagonal.
         //
         // Three rules have to be right to land V 6 / E 9 / F 4, and each failure
         // gives E 10 / F 5 instead: the reverse apply order, the tie-break, and
@@ -6199,30 +5669,14 @@ mod tests {
     }
 
     #[test]
-    fn re_inflated_pending_face_is_abandoned_not_re_split() {
-        // §7.0.3 — the re-inflation channel, and the *only* clause that closes it.
-        // The mirror of the test above: the same pillow, but the triangle is face
-        // 0, so pass three (reverse order) applies the **quad** first and leaves
-        // the triangle pending.
+    fn strip_lays_nothing_on_a_triangle_a_corner_type_altered() {
+        // The mirror of the test above: the triangle is face 0, so the quad is
+        // applied first. Its corner cut `m_ab - m_bc` lands on the triangle, whose
+        // rim loses `b` and gains the quad's inner vert: five corners again.
         //
-        // The quad's INNERVERT corner cut `m_ab - m_bc` finds its fewest-corners
-        // carrier in the triangle (a 5-ring, against the quad's own 6-ring) and
-        // carves it: the triangle retains (m_ab, a, c, m_bc) — 4 corners, with the
-        // original corner `b` peeled off into the new fragment. Step 2 then splits
-        // that chord to give birth to `c_in`, which rejoins the triangle's ring.
-        //
-        // The triangle is now back at 5 corners, and every quantity pass one
-        // recorded about it still checks out: length 5 = 3 + 1x2 = expected_len;
-        // pass-two midpoint census 2 = its cut count; original-corner count 3 =
-        // its pre_len. The anchor survives too — the carve peeled `b`, not the
-        // corner the scan happened to anchor on, and *which* corner that is falls
-        // out of the face's stored ring start, so the anchor clause is a coin-flip
-        // on winding here. Only "my ring carries a vert pass three minted" tells
-        // the truth: the triangle abandons, and lays nothing.
-        //
-        // A second `m_ab - m_bc` edge (laid straight across the m_ab - c_in - m_bc
-        // chain, on a ring the §6.2 pattern was never matched for) is the exact
-        // signature of the gate that misses this. V 7 / E 9 / F 3.
+        // The triangle is a strip face, and the strip lays nothing on a rim that holds
+        // an inner vert. Its connect would be dropped in any case (§7.1.1): the quad
+        // carries both verts too. V 7 / E 9 / F 3.
         let (mut mesh, [_a, _b, _c, _d], e_ab, e_bc) = triangle_quad_shared_two_edges();
 
         let geom = match mesh.subdivide_edges(
@@ -6242,8 +5696,7 @@ mod tests {
         let (m_ab, m_bc) = (geom.verts[0], geom.verts[1]);
         assert!(
             mesh.query_edge_exists(m_ab, m_bc).is_none(),
-            "the corner cut was split by `c`, so no direct m_ab - m_bc edge may exist: \
-             one here is the abandoned template laying its pattern anyway"
+            "the corner cut was split by `c`, and the strip lays nothing"
         );
 
         let mut shapes: Vec<usize> = mesh.face_keys().iter().map(|&f| mesh.face_len(f)).collect();
@@ -6251,8 +5704,8 @@ mod tests {
         assert_eq!(
             shapes,
             vec![4, 5, 6],
-            "the quad stays a whole hexagon, the carved triangle a re-inflated 5-ring, \
-             and the peeled corner a 4-ring — no spurious fragment"
+            "the quad stays a whole hexagon, the triangle has five corners again, and \
+             the piece at `b` has four"
         );
 
         assert_eq!(
@@ -6263,7 +5716,7 @@ mod tests {
         assert_eq!(
             geom.faces.len(),
             2,
-            "both faces were recorded, and abandonment revokes no mark"
+            "both faces were recorded, and laying nothing revokes no mark"
         );
     }
 
@@ -8115,6 +7568,307 @@ mod tests {
             assert_eq!(mesh.face_count(), cells + 1, "{cuts} cuts");
             let lattice_interior = cuts * (cuts - 1) / 2;
             assert_eq!(geom.inner_verts.len(), 3 * cuts + lattice_interior);
+        }
+    }
+
+    /// §4.1: a quad `a, b, a, c` has four edges in two parallel pairs, so its opposite
+    /// edges share `a`. They are still opposite in the cut mask, and the strip's.
+    #[test]
+    fn opposite_edges_that_share_a_vert_take_no_corner_type() {
+        for corner_type in CORNER_TYPES {
+            for cuts in [1, 2] {
+                let mut mesh = LoopMesh::new();
+                let [a, b, c] =
+                    [Vec3::ZERO, Vec3::X, Vec3::Y].map(|position| mesh.create_vertex(position));
+                let edges = [[a, b], [b, a], [a, c], [c, a]]
+                    .map(|ends| mesh.create_edge(ends, EdgeCreateFlags::NONE));
+                mesh.face_create(&[a, b, a, c], &edges, FaceCreateFlags::NONE);
+
+                let sides = [edges[0], edges[2]];
+                let geom = ran(mesh.subdivide_edges(&sides, corner_params(corner_type, cuts)));
+
+                let what = format!("{corner_type:?}, {cuts} cuts");
+                assert_eq!(
+                    counts(&mesh),
+                    (3 + 2 * cuts, 4 + 3 * cuts, cuts + 1),
+                    "{what}"
+                );
+                assert_eq!(geom.inner_edges.len(), cuts, "the strip's: {what}");
+            }
+        }
+    }
+
+    // ---- §7.0.3: a template on a rim a neighbour altered ----
+
+    /// §7.0.3's worked example. The first quad's rim has eight corners again, with
+    /// the second quad's `b_2` where `v1` was, and its pattern runs on that rim.
+    #[test]
+    fn inner_vert_runs_on_a_quad_its_neighbour_altered() {
+        for (cuts, want) in [(1, (9, 12, 4)), (2, (13, 19, 7)), (3, (17, 27, 11))] {
+            let (mut mesh, [v0, v1, v2, v3, v4], e01) = quad_quad_shared_two_edges();
+            let e12 = mesh.query_edge_exists(v1, v2).unwrap();
+            let altered = mesh.face_keys()[0];
+
+            let params = corner_params(QuadCornerType::InnerVert, cuts);
+            let geom = ran(mesh.subdivide_edges(&[e01, e12], params));
+
+            mesh.validate_topology();
+            assert_eq!(counts(&mesh), want, "{cuts} cuts");
+            if cuts == 2 {
+                let [p1, p2, q1, q2, b2, b1, a2, a1] = geom.verts[..] else {
+                    panic!("four rim cuts and two inner verts a quad");
+                };
+                let rim = vec![v0, p1, p2, b2, q1, q2, v2, v3];
+                assert_eq!(cycle_from(&mesh, altered, v0), rim);
+                expect_fragments(
+                    &mesh,
+                    &[
+                        rim,
+                        vec![v1, p2, p1, a1, q2, q1],
+                        vec![v1, q1, a2, p2],
+                        vec![p2, a2, q1, b2],
+                        vec![p1, b1, q2, a1],
+                        vec![v0, v4, b1, p1],
+                        vec![v2, q2, b1, v4],
+                    ],
+                );
+            }
+        }
+    }
+
+    /// The corners of `face` in loop order, from `start`.
+    fn cycle_from(mesh: &LoopMesh, face: FaceKey, start: VertexKey) -> Vec<VertexKey> {
+        let mut verts = mesh.face_vert_keys(face).to_vec();
+        let at = verts.iter().position(|&vert| vert == start).unwrap();
+        verts.rotate_left(at);
+        verts
+    }
+
+    /// The quad takes `b` off the triangle's rim and puts `inner` in its place. A
+    /// triangle that starts at `b` has then lost its anchor, and its fill starts from
+    /// the face's first corner, `m_ab`.
+    #[test]
+    fn tri_fill_runs_on_an_altered_rim_with_its_anchor_on_or_off_it() {
+        for anchor_kept in [true, false] {
+            let mut mesh = LoopMesh::new();
+            let [a, b, c, d] = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y]
+                .map(|position| mesh.create_vertex(position));
+            let [e_ab, e_bc, e_ca] =
+                [[a, b], [b, c], [c, a]].map(|ends| mesh.create_edge(ends, EdgeCreateFlags::NONE));
+            let triangle = if anchor_kept {
+                mesh.face_create(&[a, c, b], &[e_ca, e_bc, e_ab], FaceCreateFlags::NONE)
+            } else {
+                mesh.face_create(&[b, a, c], &[e_ab, e_ca, e_bc], FaceCreateFlags::NONE)
+            };
+            mesh.face_create_verts(&[a, b, c, d], FaceCreateFlags::NONE);
+
+            let params = corner_params(QuadCornerType::InnerVert, 1);
+            let geom = ran(mesh.subdivide_edges(&[e_ab, e_bc, e_ca], params));
+
+            mesh.validate_topology();
+            let what = format!("anchor kept: {anchor_kept}");
+            assert_eq!(counts(&mesh), (8, 13, 6), "{what}");
+            let [m_ab, m_bc, m_ca, inner] = geom.verts[..] else {
+                panic!("three rim cuts and the quad's inner vert");
+            };
+            expect_fragments(
+                &mesh,
+                &[
+                    vec![a, m_ab, b, m_bc, c, d],
+                    vec![b, m_ab, m_bc],
+                    vec![m_ab, inner, m_bc],
+                    vec![a, m_ca, m_ab],
+                    vec![c, m_bc, m_ca],
+                    vec![m_ab, m_ca, m_bc, inner],
+                ],
+            );
+            let handle = if anchor_kept {
+                vec![m_ab, a, m_ca]
+            } else {
+                vec![m_ab, m_ca, m_bc, inner]
+            };
+            assert_eq!(cycle_from(&mesh, triangle, m_ab), handle, "{what}");
+        }
+    }
+
+    /// §7.0.3's shorter-rim example: the second quad has taken `v1` off the first,
+    /// whose five corners are `p_1, q_1, v2, v3, v0`. FAN reads positions 0, 2 and 4,
+    /// so it runs, on `p_1`, `v2` and `v0`. PATH also reads position 5, so it does not.
+    #[test]
+    fn a_short_rim_runs_a_template_that_reads_only_positions_it_has() {
+        for (corner_type, want) in [
+            (QuadCornerType::Fan, (8, 13, 6)),
+            (QuadCornerType::Path, (8, 12, 5)),
+        ] {
+            let (mut mesh, [v0, v1, v2, v3, v4], short, sides) = quads_wound_alike();
+
+            let geom = ran(mesh.subdivide_edges(&sides, corner_params(corner_type, 1)));
+
+            mesh.validate_topology();
+            assert_eq!(counts(&mesh), want, "{corner_type:?}");
+            let [p1, q1, r] = geom.verts[..] else {
+                panic!("three rim cuts");
+            };
+            let mut pieces = vec![
+                vec![v1, p1, r, q1],
+                vec![v1, q1, p1],
+                vec![v0, r, p1],
+                vec![v2, q1, r, v4],
+            ];
+            if corner_type == QuadCornerType::Fan {
+                assert_eq!(cycle_from(&mesh, short, v0), [v0, v2, v3]);
+                pieces.extend([vec![v0, v2, v3], vec![v0, p1, q1, v2]]);
+            } else {
+                assert_eq!(cycle_from(&mesh, short, v0), [v0, p1, q1, v2, v3]);
+                pieces.push(vec![v0, p1, q1, v2, v3]);
+            }
+            expect_fragments(&mesh, &pieces);
+        }
+    }
+
+    /// Quads `(v0, v1, v2, v3)` and `(v4, v2, v1, v0)`, the edges `v0-v1`, `v1-v2` and
+    /// `v0-v4`, and the first quad.
+    fn quads_wound_alike() -> (LoopMesh, [VertexKey; 5], FaceKey, [EdgeKey; 3]) {
+        let mut mesh = LoopMesh::new();
+        let verts = [
+            Vec3::Y,
+            Vec3::new(0.2, 0.0, 0.0),
+            Vec3::NEG_Y,
+            Vec3::NEG_X,
+            Vec3::X,
+        ]
+        .map(|position| mesh.create_vertex(position));
+        let [v0, v1, v2, v3, v4] = verts;
+        let first = mesh.face_create_verts(&[v0, v1, v2, v3], FaceCreateFlags::NONE);
+        mesh.face_create_verts(&[v4, v2, v1, v0], FaceCreateFlags::NONE);
+        let sides =
+            [[v0, v1], [v1, v2], [v0, v4]].map(|[a, b]| mesh.query_edge_exists(a, b).unwrap());
+        (mesh, verts, first, sides)
+    }
+
+    /// Two faces on the edges `v0-v1` and `v1-v2`, in every winding, first corner and
+    /// set of cut edges: no altered, short or refused rim may panic.
+    #[test]
+    fn templates_never_panic_on_an_altered_rim() {
+        let build = |neighbour: &[usize], start: usize, quad_first: bool| {
+            let mut mesh = LoopMesh::new();
+            let verts = [
+                Vec3::Y,
+                Vec3::new(0.2, 0.0, 0.0),
+                Vec3::NEG_Y,
+                Vec3::NEG_X,
+                Vec3::X,
+            ]
+            .map(|position| mesh.create_vertex(position));
+            let mut rings = [&[0, 1, 2, 3][..], neighbour].map(|ring| {
+                let mut ring: Vec<VertexKey> = ring.iter().map(|&index| verts[index]).collect();
+                let first = start % ring.len();
+                ring.rotate_left(first);
+                ring
+            });
+            if !quad_first {
+                rings.swap(0, 1);
+            }
+            for ring in &rings {
+                mesh.face_create_verts(ring, FaceCreateFlags::NONE);
+            }
+            mesh
+        };
+        let neighbours: [&[usize]; 4] = [&[1, 0, 4, 2], &[2, 4, 0, 1], &[1, 0, 2], &[2, 0, 1]];
+        let [inner_vert, path, fan] = CORNER_TYPES;
+        let corner_types = [inner_vert, path, fan, QuadCornerType::StraightCut];
+        let mut runs = 0;
+        for neighbour in neighbours {
+            for (quad_first, start) in (0..4).flat_map(|start| [(true, start), (false, start)]) {
+                let edge_count = build(neighbour, start, quad_first).edge_count();
+                for cut_set in 1u32..1 << edge_count {
+                    for corner_type in corner_types {
+                        for cuts in 1..=3 {
+                            let mut mesh = build(neighbour, start, quad_first);
+                            let mut sides = mesh.edge_keys();
+                            let mut bit = 0;
+                            sides.retain(|_| {
+                                bit += 1;
+                                cut_set & (1 << (bit - 1)) != 0
+                            });
+                            ran(mesh.subdivide_edges(&sides, corner_params(corner_type, cuts)));
+                            mesh.validate_topology();
+                            runs += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            runs,
+            2 * 8 * 12 * (63 + 31),
+            "every edge is in some cut set"
+        );
+    }
+
+    /// §9.5.3.4's table: each connect's edge names the flanking run's vert first, and
+    /// each piece in creation order, after the one that keeps the handle.
+    #[test]
+    fn quad_three_edges_creation_order() {
+        for cuts in [1usize, 2, 3] {
+            let (mesh, _, _, [v0, v1, v2, v3], [a, b, c]) =
+                quad_three_edge_template_at(cuts as u32);
+            let (edges, pieces) = match cuts {
+                1 => (
+                    vec![[a[0], b[0]], [c[0], b[0]], [a[0], c[0]]],
+                    vec![
+                        vec![a[0], v1, b[0]],
+                        vec![a[0], b[0], c[0]],
+                        vec![b[0], v2, c[0]],
+                        vec![v0, a[0], c[0], v3],
+                    ],
+                ),
+                2 => (
+                    vec![[a[1], b[0]], [c[0], b[1]], [a[0], c[1]], [a[1], c[0]]],
+                    vec![
+                        vec![a[1], v1, b[0]],
+                        vec![a[1], b[0], b[1], c[0]],
+                        vec![b[1], v2, c[0]],
+                        vec![v0, a[0], c[1], v3],
+                        vec![a[0], a[1], c[0], c[1]],
+                    ],
+                ),
+                _ => (
+                    vec![
+                        [a[2], b[0]],
+                        [a[1], b[1]],
+                        [c[1], b[1]],
+                        [c[0], b[2]],
+                        [a[0], c[2]],
+                        [a[1], c[1]],
+                    ],
+                    vec![
+                        vec![a[2], v1, b[0]],
+                        vec![a[1], a[2], b[0], b[1]],
+                        vec![a[1], b[1], c[1]],
+                        vec![b[1], b[2], c[0], c[1]],
+                        vec![b[2], v2, c[0]],
+                        vec![v0, a[0], c[2], v3],
+                        vec![a[0], a[1], c[1], c[2]],
+                    ],
+                ),
+            };
+            let got_edges: Vec<[VertexKey; 2]> = mesh.edge_keys()[4 + 3 * cuts..]
+                .iter()
+                .map(|&edge| mesh.edge_vertices(edge))
+                .collect();
+            assert_eq!(got_edges, edges, "{cuts} cuts");
+            let sorted = |mut verts: Vec<VertexKey>| {
+                verts.sort_unstable_by_key(|vert| vert.as_usize());
+                verts
+            };
+            let got_pieces: Vec<Vec<VertexKey>> = mesh
+                .face_keys()
+                .into_iter()
+                .map(|face| sorted(mesh.face_vert_keys(face).to_vec()))
+                .collect();
+            let pieces: Vec<Vec<VertexKey>> = pieces.into_iter().map(sorted).collect();
+            assert_eq!(got_pieces, pieces, "{cuts} cuts");
         }
     }
 
