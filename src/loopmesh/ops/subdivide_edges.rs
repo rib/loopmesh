@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use glam::Vec3;
 use smallvec::SmallVec;
@@ -501,8 +502,8 @@ impl GeomRecorder {
 
     /// Record a midpoint vert and the two edge-halves of the just-split input
     /// edge into `geom.out`, `geom_split.out`, and `geom_inner.out` (§3).
-    /// `original_half` is the input-edge handle that survives the split (the
-    /// near-side half), `new_half` the freshly-created far-side half. Every rim
+    /// `original_half` is the input-edge handle that survives the split and keeps
+    /// the far end, `new_half` joins the first end to the midpoint. Every rim
     /// midpoint is inner (§1), so the vert lands in `geom_inner.out` too.
     fn record_split(
         &mut self,
@@ -684,13 +685,37 @@ impl LoopMesh {
         edges: &[EdgeKey],
         params: SubdivideParams,
     ) -> SubdivideResult {
-        self.run_operator_refreshing_normals(|mesh| mesh.subdivide_edges_body(edges, params))
+        self.subdivide_edges_at(edges, params, &HashMap::new())
+    }
+
+    /// [`Self::subdivide_edges`] with the cut of some edges placed by the caller
+    /// (§3.2). A position runs from the edge's first stored end, 0, to its second,
+    /// 1, and may lie outside that range: the vert then lies on the edge's line,
+    /// beyond the nearer end. The faces re-split as they do for cuts at the middle.
+    ///
+    /// `positions` is read only at `params.cuts == 1`. An edge without an entry is
+    /// cut at its middle, and an entry for an edge that is not cut does nothing.
+    ///
+    /// An entry changes what the displacement options do, even an entry of 1/2
+    /// (§9.0). Without `use_sphere`, `smooth` puts the vert on the edge's first
+    /// end. `use_sphere` projects from the position given, and `fractal` samples
+    /// its noise there.
+    pub fn subdivide_edges_at(
+        &mut self,
+        edges: &[EdgeKey],
+        params: SubdivideParams,
+        positions: &HashMap<EdgeKey, f32>,
+    ) -> SubdivideResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.subdivide_edges_body(edges, params, positions)
+        })
     }
 
     fn subdivide_edges_body(
         &mut self,
         edges: &[EdgeKey],
         params: SubdivideParams,
+        positions: &HashMap<EdgeKey, f32>,
     ) -> SubdivideResult {
         if params.cuts == 0 {
             return SubdivideResult::Ran(SubdivideGeom::default());
@@ -718,22 +743,27 @@ impl LoopMesh {
         let cut_vert_layer = self.push_vert_op_flag_layer();
 
         // ---- Pass two: per-edge midpoint insertion (§3) ----
-        // Each input edge is split once at t = 0.5. The edge_split wrapper does
-        // the position lerp and the per-vert / per-edge / per-loop linear
-        // interpolation (§7.2 along-edge blend) for us.
+        // Each input edge is split once, at its middle or where the caller placed
+        // the cut (§3.2). The edge_split wrapper does the position lerp and the
+        // per-vert / per-edge / per-loop interpolation (§7.2) for us.
         for &edge in edges {
             let [near, far] = self.edge_vert_keys(edge);
             let ends = placement
                 .moves_verts()
                 .then(|| self.reference_ends(near, far));
-            let (m, e_new) = self.edge_split(edge, near, 0.5);
+            // §9.0 — a cut the caller placed is displaced as if at the first end.
+            let (position, displaced_at) = match positions.get(&edge) {
+                Some(&position) => (position, 0.0),
+                None => (0.5, 0.5),
+            };
+            let (m, e_new) = self.edge_split(edge, near, position);
             if let Some(ends) = &ends {
-                self.place_new_vert(m, 0.5, ends, &mut placement);
+                self.place_new_vert(m, displaced_at, ends, &mut placement);
                 placement.stage_edge_ends(near, far, ends);
             }
             self.vert_op_flag_set(cut_vert_layer, m, CUT_VERT);
-            // §1 — the midpoint and the two edge-halves (`edge` survives as the
-            // near-side half, `e_new` is the far-side half) populate geom_split.
+            // §1 — the midpoint and the two edge-halves (`edge` keeps the far end,
+            // `e_new` joins the first end to the cut) populate geom_split.
             geom.record_split(self, m, edge, e_new);
         }
 
@@ -2077,12 +2107,12 @@ fn normalize(v: Vec3) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
 
     use glam::{DVec3, Vec3};
 
     use super::*;
-    use crate::loopmesh::test_support::create_face_from_verts;
+    use crate::loopmesh::test_support::{create_face_from_verts, OpposedTriangles};
 
     /// A flat 2×2 quad in `z = 0`, its normals refreshed as a caller leaves
     /// them: `smooth` and `fractal` read the stored vertex normals.
@@ -8523,6 +8553,240 @@ mod tests {
                     assert_eq!(height.abs() > 1.0e-3, bows, "lean {lean}: {height}");
                     assert!(bows || height.abs() < 1.0e-4, "lean {lean}: {height}");
                 }
+            }
+        }
+    }
+
+    // ---- §3.2: a cut position per edge ----
+
+    /// §3.2: each position runs from its own edge's first stored end, and no
+    /// position changes how the face fills.
+    #[test]
+    fn position_places_each_cut_from_its_edges_first_stored_end() {
+        for t in [0.25, 0.1, 0.0, 1.0, -0.5, 1.5] {
+            let mut mesh = LoopMesh::new();
+            let verts = [(0.1, 0.2), (2.3, 0.0), (2.0, 1.9), (0.0, 2.1)]
+                .map(|(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.3)));
+            let stored = [[0, 1], [2, 1], [2, 3], [0, 3]];
+            let edges = stored.map(|ends| {
+                mesh.create_edge(ends.map(|end: usize| verts[end]), EdgeCreateFlags::NONE)
+            });
+            mesh.face_create(&verts, &edges, FaceCreateFlags::NONE);
+            // The last edge has no entry.
+            let at = [t, 0.75, t, 0.5];
+            let want: Vec<Vec3> = stored
+                .iter()
+                .zip(at)
+                .map(|(ends, t)| {
+                    let [from, to] = ends.map(|end| mesh.vertex_position(verts[end]));
+                    from + (to - from) * t
+                })
+                .collect();
+            let positions = edges.into_iter().zip(at).take(3).collect();
+
+            let geom = ran(mesh.subdivide_edges_at(&edges, SubdivideParams::default(), &positions));
+
+            assert_eq!(counts(&mesh), (9, 12, 4), "t = {t}");
+            let got: Vec<Vec3> = geom
+                .split_verts
+                .iter()
+                .map(|&vert| mesh.vertex_position(vert))
+                .collect();
+            assert_eq!(got, want, "t = {t}");
+        }
+    }
+
+    #[test]
+    fn position_blends_corner_layers_and_copies_vertex_layers_past_the_ends() {
+        for (t, vertex_number, corner_numbers) in [
+            (0.25, 13, [13, 50]),
+            (0.0, 10, [10, 40]),
+            (1.0, 20, [20, 80]),
+            (-0.5, 10, [5, 20]),
+            (1.5, 20, [25, 100]),
+        ] {
+            let mut fixture = OpposedTriangles::new();
+            let desc = ElementAttributeDesc::numeric("number", AttrType::I32);
+            let on_verts = fixture
+                .mesh
+                .register_vertex_attribute(desc.clone())
+                .unwrap();
+            let on_corners = fixture.mesh.register_loop_attribute(desc).unwrap();
+            for (vertex, number, numbers) in
+                [(fixture.start, 10, [10, 40]), (fixture.end, 20, [20, 80])]
+            {
+                let corners = fixture.corners_at(vertex);
+                let mesh = &mut fixture.mesh;
+                mesh.vertex_attribs_mut()
+                    .set_i32(on_verts, vertex.as_usize(), number);
+                for (corner, number) in corners.into_iter().zip(numbers) {
+                    mesh.loop_attribs_mut()
+                        .set_i32(on_corners, corner.as_usize(), number);
+                }
+            }
+            let (mut mesh, edge) = (fixture.mesh, fixture.edge);
+
+            let geom = ran(mesh.subdivide_edges_at(
+                &[edge],
+                SubdivideParams::default(),
+                &HashMap::from([(edge, t)]),
+            ));
+
+            let cut = geom.split_verts[0];
+            assert_eq!(
+                mesh.vertex_attribs().get_i32(on_verts, cut.as_usize()),
+                Some(vertex_number),
+                "t = {t}"
+            );
+            // Each triangle is halved, and both halves keep the corner value.
+            let mut got: Vec<i32> = mesh
+                .face_keys()
+                .into_iter()
+                .flat_map(|face| mesh.face_loop_keys(face))
+                .filter(|&corner| mesh.loop_vertex(corner) == cut)
+                .map(|corner| {
+                    let attribs = mesh.loop_attribs();
+                    attribs.get_i32(on_corners, corner.as_usize()).unwrap()
+                })
+                .collect();
+            got.sort_unstable();
+            let [low, high] = corner_numbers;
+            assert_eq!(got, [low, low, high, high], "t = {t}");
+        }
+    }
+
+    /// §3.2: nothing but the entry of an edge cut once is read, and an edge listed
+    /// twice is still cut once.
+    #[test]
+    fn position_is_read_only_for_an_edge_cut_once() {
+        let cut = |cuts: u32, positions: fn(&[EdgeKey], EdgeKey) -> HashMap<EdgeKey, f32>| {
+            let mut mesh = LoopMesh::new();
+            unit_quad(&mut mesh);
+            let edges = mesh.edge_keys();
+            let [a, b] = [5.0, 6.0].map(|x| mesh.create_vertex(Vec3::new(x, 0.0, 0.0)));
+            let stale = mesh.create_edge([a, b], EdgeCreateFlags::NONE);
+            mesh.edge_kill(stale);
+            let positions = positions(&edges, stale);
+            let params = SubdivideParams::default().cuts(cuts);
+            let listed = [edges[0], edges[0]];
+            let geom = ran(mesh.subdivide_edges_at(&listed, params, &positions));
+            inserted_positions(&mesh, &geom)
+        };
+        let none = |_: &[EdgeKey], _| HashMap::new();
+        let first = |edges: &[EdgeKey], _| HashMap::from([(edges[0], 0.25)]);
+        let others = |edges: &[EdgeKey], stale| {
+            HashMap::from([
+                (edges[0], 0.25),
+                (edges[1], 0.75),
+                (stale, 0.75),
+                (EdgeKey(9999), 0.75),
+                (EdgeKey::NULL, 0.75),
+            ])
+        };
+        assert_eq!(cut(2, first), cut(2, none));
+        assert_eq!(cut(1, first), [Vec3::new(0.5, 0.0, 0.0)]);
+        assert_eq!(cut(1, others), cut(1, first));
+    }
+
+    /// §9.0: an edge with an entry is displaced at `t = 0` from the chord position
+    /// the entry gives, whatever the entry, and the vert's normal is the first
+    /// end's. The centre reads both from the rim.
+    #[test]
+    fn position_displaces_a_cut_as_its_edges_first_end() {
+        let base = SubdivideParams::default();
+        let falloffs = [
+            SmoothFalloff::Smooth,
+            SmoothFalloff::Root,
+            SmoothFalloff::Linear,
+        ];
+        let mut runs = falloffs
+            .map(|falloff| base.smooth(0.8).smooth_falloff(falloff))
+            .to_vec();
+        runs.extend([
+            base.fractal(0.4).seed(5),
+            base.smooth(1.5).use_sphere(true),
+            base.smooth(0.8).fractal(0.4).seed(5),
+            base.smooth(1.5).use_sphere(true).fractal(0.4).seed(5),
+        ]);
+        for params in runs {
+            let (mut mesh, corners, sides) = folded_fill_face(4);
+            let offset = mesh.fractal_offset(&params);
+            let ends: Vec<GuideEnd> = corners.iter().map(|&v| guide_end(&mesh, v)).collect();
+            // The last side has no entry.
+            let entries = [0.25, 0.5, 1.25];
+            let rim: Vec<GuideEnd> = (0..4)
+                .map(|side| {
+                    let pair = [ends[side], ends[(side + 1) % 4]];
+                    let (at, t) = entries.get(side).map_or((0.5, 0.5), |&at| (at, 0.0));
+                    let chord = pair[0].co.lerp(pair[1].co, at);
+                    GuideEnd {
+                        co: guide_position(chord, t, pair, &params, offset),
+                        no: pair[0].no.lerp(pair[1].no, t).normalize_or_zero(),
+                    }
+                })
+                .collect();
+            let centre = guide_run([rim[0], rim[2]], 1, &params, offset)[0];
+            let want: Vec<DVec3> = rim.iter().chain([&centre]).map(|end| end.co).collect();
+            let positions = sides
+                .iter()
+                .zip(entries)
+                .map(|(&side, at)| (side, at as f32))
+                .collect();
+
+            ran(mesh.subdivide_edges_at(&sides, params, &positions));
+
+            let new_verts = mesh.vert_keys()[5..].to_vec();
+            assert_positions(&mesh, &new_verts, &want, &format!("{params:?}"));
+            if !params.use_sphere && params.fractal == 0.0 {
+                for side in 0..3 {
+                    let got = mesh.vertex_position(new_verts[side]).as_dvec3();
+                    assert!(got.distance(ends[side].co) < 1.0e-6, "{params:?}, {side}");
+                }
+            }
+        }
+    }
+
+    /// §9.0: `smooth` moves a placed cut to the first end on flat geometry too,
+    /// where it leaves an evenly spaced cut on its chord.
+    #[test]
+    fn smooth_moves_a_placed_cut_to_the_first_end_of_a_flat_edge() {
+        for (at, smooth) in [(0.5, 0.01), (0.5, 1.0), (0.25, 1.0), (1.5, 0.3)] {
+            let mut mesh = LoopMesh::new();
+            unit_quad(&mut mesh);
+            let edges = mesh.edge_keys();
+            let [placed, even] = [edges[1], edges[3]];
+            let params = SubdivideParams::default().smooth(smooth);
+            let positions = HashMap::from([(placed, at)]);
+
+            let geom = ran(mesh.subdivide_edges_at(&[placed, even], params, &positions));
+
+            let got: Vec<Vec3> = geom
+                .split_verts
+                .iter()
+                .map(|&vert| mesh.vertex_position(vert))
+                .collect();
+            let want = [Vec3::new(2.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
+            for (got, want) in got.iter().zip(want) {
+                assert!(got.distance(want) < 1.0e-6, "{at}, {smooth}: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_positions_do_not_panic() {
+        for t in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (mut mesh, _, sides) = folded_fill_face(4);
+            let positions: HashMap<EdgeKey, f32> = sides.iter().map(|&side| (side, t)).collect();
+            let bisected = mesh.bisect_edges_at(&sides, 1, &positions);
+            assert_eq!(bisected.verts.len(), 4, "{t}");
+
+            let base = SubdivideParams::default().fractal(0.4).seed(5);
+            for params in [base, base.smooth(0.8), base.smooth(1.5).use_sphere(true)] {
+                let (mut mesh, _, sides) = folded_fill_face(4);
+                let positions = sides.iter().map(|&side| (side, t)).collect();
+                ran(mesh.subdivide_edges_at(&sides, params, &positions));
+                // The quad's four cells and the flap's two halves.
+                assert_eq!(mesh.face_count(), 6, "{t}, {params:?}");
             }
         }
     }

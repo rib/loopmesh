@@ -1,17 +1,21 @@
+use std::collections::HashMap;
+
 use crate::loopmesh::*;
 
-/// The geometry [`LoopMesh::bisect_edges`] created, gathered as a set
+/// The output slot of [`LoopMesh::bisect_edges`]
 /// ([`BISECT_EDGES.md`](../../../../bmesh-guides/operators/BISECT_EDGES.md)
-/// §1). Enumeration order is not observable for parity; treat these as a set.
+/// §1). Enumeration order is not observable for parity; treat these as sets.
 ///
 /// Unlike [`SubdivideGeom`], there is no `faces` field: bisect-edges never
-/// re-splits a face, so the only geometry it produces is the midpoint verts
-/// (and the edge-halves they sit between). The face count is invariant (§4).
+/// re-splits a face. The face count is invariant (§4).
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct BisectGeom {
-    /// Every midpoint vert inserted on a cut edge (§3 / §3.2). A cut edge
-    /// shared by several faces still contributes only its midpoints once (§2).
+    /// Every vert inserted on a cut edge (§3 / §3.2). A cut edge shared by
+    /// several faces still contributes only its own verts once (§2).
     pub verts: Vec<VertexKey>,
+    /// Every piece of every cut edge, the one that keeps the input edge's key
+    /// included. Holds no edge twice, also when the caller lists one twice.
+    pub edges: Vec<EdgeKey>,
 }
 
 impl LoopMesh {
@@ -39,40 +43,81 @@ impl LoopMesh {
     /// midpoint as a flat corner (§2 / §5). A wire edge with no incident faces
     /// is split into collinear segments with no face involved (§5).
     ///
-    /// `cuts = 0` is a no-op that leaves the mesh unchanged (§5). Returns the
-    /// midpoint verts created (`geom_split.out`, §1); the face set is invariant.
+    /// `cuts = 0` is a no-op that leaves the mesh unchanged (§5). An edge listed
+    /// twice is cut twice, the second time on the piece that kept its key (§3).
+    /// Returns the new verts and the pieces of the cut edges (§1).
     pub fn bisect_edges(&mut self, edges: &[EdgeKey], cuts: u32) -> BisectGeom {
-        self.run_operator_refreshing_normals(|mesh| mesh.bisect_edges_body(edges, cuts))
+        self.bisect_edges_at(edges, cuts, &HashMap::new())
     }
 
-    fn bisect_edges_body(&mut self, edges: &[EdgeKey], cuts: u32) -> BisectGeom {
-        let mut geom = BisectGeom::default();
+    /// [`Self::bisect_edges`] with the cut of some edges placed by the caller
+    /// (§3.1). A position runs from the edge's first stored end, 0, to its
+    /// second, 1, and may lie outside that range: the vert then lies on the edge's
+    /// line, beyond the nearer end.
+    ///
+    /// `positions` is read only at `cuts == 1`. An edge without an entry is cut at
+    /// its middle, and an entry for an edge that is not cut does nothing.
+    pub fn bisect_edges_at(
+        &mut self,
+        edges: &[EdgeKey],
+        cuts: u32,
+        positions: &HashMap<EdgeKey, f32>,
+    ) -> BisectGeom {
+        self.run_operator_refreshing_normals(|mesh| mesh.bisect_edges_body(edges, cuts, positions))
+    }
+
+    fn bisect_edges_body(
+        &mut self,
+        edges: &[EdgeKey],
+        cuts: u32,
+        positions: &HashMap<EdgeKey, f32>,
+    ) -> BisectGeom {
         if cuts == 0 {
-            return geom;
+            return BisectGeom::default();
         }
 
-        // The entire operation: one per-edge multi-cut split per named edge, in
-        // a single forward pass. `edge_split_n` places each midpoint on the
-        // chord at t = i/(N+1) (so t = 0.5 for the single cut) and applies the
-        // §6 two-source-linear per-vert / per-loop / per-edge interpolation. No
-        // face is ever inspected, so there is no per-face re-split to suppress —
-        // there simply is none.
+        let mut verts = Vec::with_capacity(edges.len() * cuts as usize);
+        // The piece at an edge's second end keeps its key, so the listed keys are
+        // themselves pieces, one each however often they are listed.
+        let mut pieces = Vec::with_capacity(edges.len() * (cuts as usize + 1));
+        pieces.extend_from_slice(edges);
+        pieces.sort_unstable_by_key(|edge| edge.as_usize());
+        pieces.dedup();
+
+        // The entire operation: no face is ever inspected.
         for &edge in edges {
-            let [near, _far] = self.edge_vert_keys(edge);
-            let midpoints = self.edge_split_n(edge, near, cuts);
-            geom.verts.extend(midpoints);
+            let position = match cuts {
+                1 => positions.get(&edge).copied(),
+                _ => None,
+            };
+            let [mut near, _far] = self.edge_vert_keys(edge);
+            for done in 0..cuts {
+                // §3.2 — evenly spaced cuts are each placed from the vert before.
+                let factor = position.unwrap_or(1.0 / (cuts as f32 - done as f32 + 1.0));
+                let (vert, piece) = self.edge_split(edge, near, factor);
+                verts.push(vert);
+                pieces.push(piece);
+                near = vert;
+            }
         }
 
-        geom
+        BisectGeom {
+            verts,
+            edges: pieces,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use glam::Vec3;
 
     use super::*;
-    use crate::loopmesh::test_support::create_face_from_verts;
+    use crate::loopmesh::test_support::{
+        create_face_from_verts, unblended_values, OpposedTriangles,
+    };
 
     fn counts(mesh: &LoopMesh) -> (usize, usize, usize) {
         (mesh.vertex_count(), mesh.edge_count(), mesh.face_count())
@@ -353,5 +398,204 @@ mod tests {
 
         assert_eq!(counts(&mesh), (4, 4, 1), "empty set: mesh unchanged");
         assert!(geom.verts.is_empty());
+    }
+
+    /// §3.1: the position runs from the first stored end, is not clamped, and is
+    /// `a + (b - a) * t` to the bit.
+    #[test]
+    fn position_is_measured_from_the_first_stored_end() {
+        let ends = [Vec3::new(0.1, 0.2, 0.3), Vec3::new(4.7, -1.3, 2.9)];
+        for flipped in [false, true] {
+            for t in [0.25, 0.1, 0.9, 0.0, 1.0, -0.5, 1.5] {
+                let mut mesh = LoopMesh::new();
+                let [a, b] = ends.map(|end| mesh.create_vertex(end));
+                let c = mesh.create_vertex(Vec3::new(1.0, 5.0, 0.0));
+                let [first, second] = if flipped { [b, a] } else { [a, b] };
+                let edge = mesh.create_edge([first, second], EdgeCreateFlags::NONE);
+                let face = mesh.face_create_verts(&[a, b, c], FaceCreateFlags::NONE);
+                let [from, to] = [first, second].map(|end| mesh.vertex_position(end));
+
+                let geom = mesh.bisect_edges_at(&[edge], 1, &HashMap::from([(edge, t)]));
+
+                let what = format!("t = {t}, flipped: {flipped}");
+                let cut = geom.verts[0];
+                assert_eq!(mesh.vertex_position(cut), from + (to - from) * t, "{what}");
+                assert_eq!(mesh.edge_vert_keys(edge), [cut, second], "{what}");
+                assert_eq!(mesh.face_vert_keys(face), [a, cut, b, c], "{what}");
+            }
+        }
+    }
+
+    /// The table of SUBDIVIDE_EDGES.md §3.2, on two faces that run along the edge
+    /// in opposite directions.
+    #[test]
+    fn position_blends_corner_layers_and_copies_vertex_layers_past_the_ends() {
+        type Row = (f32, (i32, bool), [i32; 2], bool, u8);
+        const ROWS: [Row; 5] = [
+            (0.25, (13, true), [13, 50], true, 190),
+            (0.0, (10, true), [10, 40], true, 250),
+            (1.0, (20, false), [20, 80], false, 10),
+            (-0.5, (10, true), [5, 20], true, 255),
+            (1.5, (20, false), [25, 100], false, 0),
+        ];
+        for (t, vertex, corners, corner_flag, corner_red) in ROWS {
+            let mut fixture = OpposedTriangles::new();
+            let mesh = &mut fixture.mesh;
+            let number = ElementAttributeDesc::numeric("number", AttrType::I32);
+            let flag = ElementAttributeDesc::numeric("flag", AttrType::Bool);
+            let vertex_number = mesh.register_vertex_attribute(number.clone()).unwrap();
+            let vertex_flag = mesh.register_vertex_attribute(flag.clone()).unwrap();
+            let corner_number = mesh.register_loop_attribute(number).unwrap();
+            let corner_flags = mesh.register_loop_attribute(flag).unwrap();
+            let colour = mesh
+                .register_loop_attribute(ElementAttributeDesc::color("colour", AttrType::Vec4U8))
+                .unwrap();
+            for (vertex, number, corner_numbers, flag, red) in [
+                (fixture.start, 10, [10, 40], true, 250),
+                (fixture.end, 20, [20, 80], false, 10),
+            ] {
+                let corners = fixture.corners_at(vertex);
+                let mesh = &mut fixture.mesh;
+                let attribs = mesh.vertex_attribs_mut();
+                attribs.set_i32(vertex_number, vertex.as_usize(), number);
+                attribs.set_bool(vertex_flag, vertex.as_usize(), flag);
+                let attribs = mesh.loop_attribs_mut();
+                for (corner, number) in corners.into_iter().zip(corner_numbers) {
+                    attribs.set_i32(corner_number, corner.as_usize(), number);
+                    attribs.set_bool(corner_flags, corner.as_usize(), flag);
+                    attribs.set_vec4u8(colour, corner.as_usize(), [red, 0, 0, 255]);
+                }
+            }
+
+            let positions = HashMap::from([(fixture.edge, t)]);
+            let geom = fixture.mesh.bisect_edges_at(&[fixture.edge], 1, &positions);
+
+            let cut = geom.verts[0];
+            let attribs = fixture.mesh.vertex_attribs();
+            let got = (
+                attribs.get_i32(vertex_number, cut.as_usize()).unwrap(),
+                attribs.get_bool(vertex_flag, cut.as_usize()).unwrap(),
+            );
+            assert_eq!(got, vertex, "vertex, t = {t}");
+            let attribs = fixture.mesh.loop_attribs();
+            let slots = fixture.corners_at(cut).map(|corner| corner.as_usize());
+            assert_eq!(
+                slots.map(|slot| attribs.get_i32(corner_number, slot).unwrap()),
+                corners,
+                "corners, t = {t}"
+            );
+            for slot in slots {
+                assert_eq!(
+                    attribs.get_bool(corner_flags, slot),
+                    Some(corner_flag),
+                    "corner flag, t = {t}"
+                );
+                assert_eq!(
+                    attribs.get_vec4u8(colour, slot).unwrap(),
+                    [corner_red, 0, 0, 255],
+                    "corner colour, t = {t}"
+                );
+            }
+            let source = if t < 1.0 {
+                OpposedTriangles::START_ID
+            } else {
+                OpposedTriangles::END_ID
+            };
+            assert_eq!(fixture.vertex_values(cut), unblended_values(source));
+            assert_eq!(
+                fixture.corner_values(cut),
+                OpposedTriangles::RUN_START_IDS.map(unblended_values)
+            );
+        }
+    }
+
+    #[test]
+    fn positions_are_ignored_at_two_cuts() {
+        let cut = |position: Option<f32>| {
+            let mut mesh = LoopMesh::new();
+            unit_quad(&mut mesh);
+            let edges = mesh.edge_keys();
+            let positions = position.map(|t| (edges[0], t)).into_iter().collect();
+            let geom = mesh.bisect_edges_at(&edges, 2, &positions);
+            geom.verts
+                .iter()
+                .map(|&vert| mesh.vertex_position(vert))
+                .collect::<Vec<Vec3>>()
+        };
+        assert_eq!(cut(Some(0.1)), cut(None));
+    }
+
+    /// §1: an entry for an uncut edge does nothing, also when its key is stale or
+    /// was never this mesh's.
+    #[test]
+    fn position_of_an_edge_that_is_not_cut_does_nothing() {
+        let mut mesh = LoopMesh::new();
+        unit_quad(&mut mesh);
+        let edges = mesh.edge_keys();
+        let [a, b] = [5.0, 6.0].map(|x| mesh.create_vertex(Vec3::new(x, 0.0, 0.0)));
+        let stale = mesh.create_edge([a, b], EdgeCreateFlags::NONE);
+        mesh.edge_kill(stale);
+        let positions = HashMap::from([
+            (edges[0], 0.25),
+            (edges[1], 0.75),
+            (stale, 0.75),
+            (EdgeKey(9999), 0.75),
+            (EdgeKey::NULL, 0.75),
+        ]);
+
+        let geom = mesh.bisect_edges_at(&edges[..1], 1, &positions);
+
+        assert_eq!(counts(&mesh), (7, 5, 1));
+        assert_eq!(
+            mesh.vertex_position(geom.verts[0]),
+            Vec3::new(0.5, 0.0, 0.0)
+        );
+    }
+
+    /// §3: the second pass cuts the piece that kept the key, at the same position.
+    #[test]
+    fn edge_listed_twice_is_cut_twice_at_its_position() {
+        for (position, want) in [(Some(0.25), [1.0, 1.75]), (None, [2.0, 3.0])] {
+            let mut mesh = LoopMesh::new();
+            let ends = [0.0, 4.0].map(|x| mesh.create_vertex(Vec3::new(x, 0.0, 0.0)));
+            let edge = mesh.create_edge(ends, EdgeCreateFlags::NONE);
+            let positions = position.map(|t| (edge, t)).into_iter().collect();
+
+            let geom = mesh.bisect_edges_at(&[edge, edge], 1, &positions);
+
+            let got: Vec<f32> = geom
+                .verts
+                .iter()
+                .map(|&vert| mesh.vertex_position(vert).x)
+                .collect();
+            assert_eq!(got, want);
+            assert_eq!(geom.edges.len(), 3, "no piece is listed twice");
+            assert_eq!(
+                geom.edges.iter().copied().collect::<HashSet<_>>(),
+                mesh.edge_keys().into_iter().collect()
+            );
+        }
+    }
+
+    /// §1: the slot holds every piece of every cut edge and no other edge.
+    #[test]
+    fn slot_holds_every_piece_of_the_cut_edges() {
+        for cuts in [1, 3] {
+            let mut mesh = LoopMesh::new();
+            unit_quad(&mut mesh);
+            let edges = mesh.edge_keys();
+
+            let geom = mesh.bisect_edges(&[edges[2], edges[0]], cuts);
+
+            assert_eq!(geom.verts.len(), 2 * cuts as usize);
+            assert_eq!(geom.edges.len(), 2 * (cuts as usize + 1), "{cuts} cuts");
+            let uncut = [edges[1], edges[3]];
+            let pieces: HashSet<EdgeKey> = mesh
+                .edge_keys()
+                .into_iter()
+                .filter(|edge| !uncut.contains(edge))
+                .collect();
+            assert_eq!(geom.edges.iter().copied().collect::<HashSet<_>>(), pieces);
+        }
     }
 }
