@@ -146,7 +146,8 @@ pub struct SubdivideParams {
     pub quad_corner_type: QuadCornerType,
     /// Restrict the per-face re-split to quad faces (§9.3). Off by default. When
     /// on, triangles and n-gons keep their inserted midpoints but are left as
-    /// flat-cornered n-gons — only quads re-split. Used by loop-cut.
+    /// flat-cornered n-gons — only quads re-split. Used by loop-cut. Unlike a face one
+    /// of the gates above keeps whole, a skipped face is not in `geom.out`.
     pub use_only_quads: bool,
     /// Catmull–Clark smoothing offset (§9.1). The master gain on the
     /// off-chord displacement: `0.0` (default) leaves every midpoint exactly on
@@ -260,8 +261,8 @@ impl SubdivideParams {
     /// Toggle the quad-only re-split restriction (§9.3). Off by default. With
     /// this on, only quad faces re-split; a touched triangle or n-gon keeps its
     /// inserted midpoint(s) but is left as a flat-cornered n-gon — the §6 /
-    /// §5.3 / §7 surgery is skipped. The gate filters the per-face dispatch
-    /// only; every cut edge still gains its midpoint in §3.
+    /// §5.3 / §7 surgery is skipped — and is not in `geom.out`. The gate filters the
+    /// per-face dispatch only; every cut edge still gains its midpoint in §3.
     #[must_use]
     pub fn use_only_quads(mut self, enabled: bool) -> Self {
         self.use_only_quads = enabled;
@@ -400,10 +401,11 @@ pub struct SubdivideGeom {
     /// §9.5) and the two-edge fallback. The connecting edges of the non-grid
     /// patterns are in *no* mark-set and never appear here.
     pub edges: Vec<EdgeKey>,
-    /// `geom.out` faces (§1): one re-split mark per re-split input face plus the
-    /// inner fragment faces of the grid fills. **Not** every fragment — a
-    /// non-grid re-split face contributes a single face (the re-split-marked
-    /// original), not all its fragments.
+    /// `geom.out` faces (§1): each input face the dispatch scan recorded (§4.4), plus
+    /// the inner fragment faces of the grid fills. A recorded face is listed even when
+    /// a gate or a dropped connect leaves it whole, and one that `use_only_quads` skips
+    /// is not recorded. **Not** every fragment — a non-grid re-split face contributes
+    /// only itself.
     pub faces: Vec<FaceKey>,
     /// `geom_split.out` verts: the new midpoint verts produced by splitting the
     /// input edges (§3). A subset of [`Self::verts`].
@@ -651,8 +653,6 @@ struct FaceRecord {
     /// the run of cut edges, or the face's first corner when every edge is cut. `None`
     /// leaves the face to the fallback (§4.3).
     template: Option<(Template, VertexKey)>,
-    /// Corner count before any edge was cut.
-    pre_len: usize,
     /// How many of the face's ring edges are input edges — the **true** count.
     /// The flat-corner guard gates the record *decision*, never this value (§4.4).
     cut_count: usize,
@@ -914,23 +914,22 @@ impl LoopMesh {
         cos.abs() > 1.0 - FLAT_CORNER_COS_EPS
     }
 
-    /// §4.4 pass one — the dispatch scan. Walks every touched face **in mesh
-    /// face order**, *before* any edge is cut, and decides whether the dispatcher
-    /// records it; [`Self::push_geom_recorder`] then stamps the §1 re-split mark
-    /// on each recorded face, in the same order. The mark
-    /// means "recorded", not "re-split": pass three may abandon the template
-    /// (§7.0.3), drop every one of its connects (§7.0.2), or find no pattern at
-    /// all (a one-cut pentagon, §4.3), and the mark stands regardless. The only
-    /// thing that keeps it off a cut face is the flat-corner guard, and only on a
-    /// face no template claimed.
+    /// §4.4 pass one — the dispatch scan. Walks every touched face **in mesh face
+    /// order**, *before* any edge is cut, and decides whether the dispatcher records
+    /// it; [`Self::push_geom_recorder`] then stamps the §1 re-split mark on each
+    /// recorded face, in the same order. The mark means "recorded", not "re-split":
+    /// pass three may abandon the template (§7.0.3), drop every one of its connects
+    /// (§7.0.2), or find no pattern at all (a one-cut pentagon, §4.3), and the mark
+    /// stands regardless. Two things keep it off a cut face: `use_only_quads`, on any
+    /// face that is not a quad (§9.3), and the flat-corner guard, on a face no template
+    /// claimed.
     ///
-    /// The *pattern gates* — `use_single_edge`, `use_grid_fill`, `use_only_quads`
-    /// — are all deliberately absent here. They decide whether a matched pattern
-    /// fires in pass three, never whether the dispatcher records the face: §4.4's
-    /// record rule reads "a template matched it, or its guard-adjusted cut count
-    /// is non-zero", and a gated-off face still satisfies it. A gate that
-    /// suppressed the *record* would also suppress the §1 re-split mark, which is
-    /// A/B-visible in `geom.out`'s slot cardinalities.
+    /// The *pattern gates*, `use_single_edge` and `use_grid_fill`, are deliberately
+    /// absent here. They decide whether a matched pattern fires in pass three, never
+    /// whether the dispatcher records the face: §4.4's record rule reads "a template
+    /// matched it, or its guard-adjusted cut count is non-zero", and a gated-off face
+    /// still satisfies it. A gate that suppressed the *record* would also suppress the
+    /// §1 re-split mark, which is A/B-visible in `geom.out`'s slot cardinalities.
     fn dispatch_scan(
         &mut self,
         cut_layer: crate::op_flags::EdgeOpFlagLayer,
@@ -945,6 +944,11 @@ impl LoopMesh {
 
         let mut records: Vec<FaceRecord> = Vec::with_capacity(touched.len());
         for face in touched {
+            // §9.3 — read here, before any cut adds a corner to the face.
+            if params.use_only_quads && self.face_len(face) != 4 {
+                continue;
+            }
+
             // Which of the face's edges are cut, by position in loop order (§4.1).
             let mut cut_sides: SmallVec<[usize; 4]> = SmallVec::new();
             let mut pre_len = 0usize;
@@ -995,7 +999,6 @@ impl LoopMesh {
             records.push(FaceRecord {
                 face,
                 template: template.map(|template| (template, anchor)),
-                pre_len,
                 cut_count: cut_sides.len(),
             });
         }
@@ -1019,15 +1022,14 @@ impl LoopMesh {
         geom
     }
 
-    /// §4.1 — the §5 / §6 / §9.5 template that claims this face, if any. Keyed on
-    /// the pre-cut ring's corner count and cut-edge **mask** (for the ambiguous
-    /// quad-two-edge row, whether the two cut edges are adjacent, and which
-    /// corner strategy is in force). The pattern gates (`use_single_edge`,
-    /// `use_grid_fill`, `use_only_quads`) are deliberately not consulted: they
-    /// decide whether a matched pattern *fires*, not whether a template claims
-    /// the face — and hence not whether the dispatcher records it. The
-    /// `quad_corner_type` strategy *is* consulted, because it does not gate a
-    /// template, it chooses one (and `STRAIGHT_CUT` chooses none, dropping the
+    /// §4.1 — the §5 / §6 / §9.5 template that claims this face, if any. Keyed on the
+    /// pre-cut ring's corner count and cut-edge **mask** (for the ambiguous
+    /// quad-two-edge row, whether the two cut edges are adjacent, and which corner
+    /// strategy is in force). The pattern gates (`use_single_edge`, `use_grid_fill`)
+    /// are deliberately not consulted: they decide whether a matched pattern *fires*,
+    /// not whether a template claims the face — and hence not whether the dispatcher
+    /// records it. The `quad_corner_type` strategy *is* consulted, because it does not
+    /// gate a template, it chooses one (and `STRAIGHT_CUT` chooses none, dropping the
     /// row onto the fallback the guard can reach).
     fn matching_template(
         pre_len: usize,
@@ -1062,12 +1064,7 @@ impl LoopMesh {
         geom: &mut GeomRecorder,
         longest_strip_rim: &mut usize,
     ) {
-        // §9.3 — `use_only_quads` and the two gates below stop the *pattern*, not the
-        // record: the face keeps its re-split mark (§4.4) and its rim cut verts.
         let params = placement.params;
-        if params.use_only_quads && record.pre_len != 4 {
-            return;
-        }
         let Some((template, anchor)) = record.template else {
             // §4.3 — a template-less face with any other cut count stays one n-gon.
             if record.cut_count == 2 {
@@ -1080,6 +1077,8 @@ impl LoopMesh {
             }
             return;
         };
+        // The gates stop the *pattern*, not the record: the face keeps its re-split mark
+        // (§4.4) and its rim cut verts.
         let enabled = match template {
             Template::TriOneEdge | Template::QuadOneEdge => params.use_single_edge,
             Template::TriFill | Template::QuadFill => params.use_grid_fill,
@@ -3197,15 +3196,10 @@ mod tests {
             _ => panic!("subdivide ran"),
         };
 
-        // §4.4 — the gate suppresses the *pattern*, not the *record*: a one-cut
-        // triangle matches a template (§6.1), so the dispatcher records it and
-        // stamps its §1 re-split mark whatever the gate then does with it. (This
-        // is the same reasoning that keeps a gated-off `use_single_edge` quad
-        // marked — a gate is not a dispatch key.)
         assert_eq!(
             geom.geom().faces.len(),
-            2,
-            "gate ON: the triangle is still recorded and marked, only its pattern is suppressed"
+            1,
+            "gate ON: the scan passes the triangle over, so only the quad is marked"
         );
 
         let (v, e, f) = counts(&mesh);
@@ -3277,6 +3271,46 @@ mod tests {
             mesh.query_edge_exists(mid, apex).is_some(),
             "gate OFF: triangle re-splits, midpoint connects to apex"
         );
+    }
+
+    /// §9.3: a face the option skips is never recorded, so it has no re-split mark and
+    /// is not in `geom.out`. With the option off a pentagon with one cut edge is listed,
+    /// though no pattern re-splits it.
+    #[test]
+    fn use_only_quads_leaves_a_skipped_face_out_of_geom() {
+        for other in [&[1, 4, 2][..], &[1, 4, 5, 6, 2]] {
+            for (cuts, only_quads) in [(1, true), (2, true), (1, false), (2, false)] {
+                let mut mesh = LoopMesh::new();
+                let verts = [
+                    Vec3::ZERO,
+                    Vec3::X,
+                    Vec3::new(1.0, 1.0, 0.0),
+                    Vec3::Y,
+                    Vec3::new(2.0, -0.5, 0.0),
+                    Vec3::new(3.0, 0.5, 0.0),
+                    Vec3::new(2.0, 1.5, 0.0),
+                ]
+                .map(|position| mesh.create_vertex(position));
+                let [quad, skipped] = [&[0, 1, 2, 3], other].map(|ring| {
+                    let ring: Vec<VertexKey> = ring.iter().map(|&index| verts[index]).collect();
+                    mesh.face_create_verts(&ring, FaceCreateFlags::NONE)
+                });
+                let shared = mesh.query_edge_exists(verts[1], verts[2]).unwrap();
+
+                let params = SubdivideParams::default()
+                    .cuts(cuts)
+                    .use_only_quads(only_quads);
+                let geom = ran(mesh.subdivide_edges(&[shared], params));
+
+                let mut want = vec![quad];
+                if !only_quads {
+                    want.push(skipped);
+                }
+                let corners = other.len();
+                let what = format!("{corners} corners, {cuts} cuts, only quads: {only_quads}");
+                assert_eq!(geom.geom().faces, want, "{what}");
+            }
+        }
     }
 
     #[test]
