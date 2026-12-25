@@ -711,6 +711,33 @@ mod tests {
         assert_eq!(observed, [copied; 2], "ccw false then true");
     }
 
+    /// §9: each input face's selection comes back on its own half, `J`'s on the
+    /// one at the new edge's radial entry, though the union between is unselected.
+    #[test]
+    fn rotation_leaves_each_face_its_own_selection() {
+        for ccw in [false, true] {
+            for first_is_selected in [false, true] {
+                let (mut mesh, shared, _) = two_quads(false);
+                let radial_faces = mesh.edge_face_keys(shared);
+                let [first, second] = [ccw as usize, !ccw as usize].map(|i| radial_faces[i]);
+                mesh.set_face_selected(first, first_is_selected);
+                mesh.set_face_selected(second, !first_is_selected);
+
+                let new_edge = mesh.edge_rotate(shared, ccw).expect("manifold quad pair");
+                let selected: Vec<bool> = mesh
+                    .edge_face_keys(new_edge)
+                    .into_iter()
+                    .map(|face| mesh.face_flags(face).contains(ElementFlags::SELECTED))
+                    .collect();
+                assert_eq!(
+                    selected,
+                    [first_is_selected, !first_is_selected],
+                    "ccw={ccw}: J's half, then K's"
+                );
+            }
+        }
+    }
+
     /// §9: the new edge is created from `J`'s corner to `K`'s, while the old
     /// edge still holds its storage slot. The right quad was built second, so
     /// it is `J` for a backward step and `K` for a forward one.

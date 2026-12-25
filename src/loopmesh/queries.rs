@@ -282,6 +282,15 @@ impl LoopMesh {
         self.faces.get(f).eflags.contains(ElementFlags::HIDDEN)
     }
 
+    /// Set or clear the face's persistent SELECTED header bit. Only this face's
+    /// flag changes: its edges and vertices keep their own.
+    pub fn set_face_selected(&mut self, f: FaceKey, selected: bool) {
+        self.faces
+            .get_mut(f)
+            .eflags
+            .set(ElementFlags::SELECTED, selected);
+    }
+
     /// Set or clear the face's persistent SMOOTH header bit. A face carrying the
     /// bit is smooth-shaded; cleared, it is flat (EDGELOOP_FILL.md §1/§5).
     pub fn set_face_smooth(&mut self, f: FaceKey, smooth: bool) {

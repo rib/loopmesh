@@ -55,9 +55,9 @@ impl LoopMesh {
     /// dissolve-family operator and `edge_rotate` are built on: it constructs
     /// the union, so every edge of the union's perimeter takes the union's loop
     /// as its radial **entry**, and the donor rules that read the entry as a
-    /// face-age channel depend on it. The union copies `donor`'s flags, selection
-    /// included, and its per-face attributes and stored normal (§9 seeds the union
-    /// from the caller's first face).
+    /// face-age channel depend on it. The union copies `donor`'s flags except
+    /// selection, its per-face attributes and its stored normal (§9 seeds the
+    /// union from the caller's first face), so it is always created unselected.
     ///
     /// Both input handles are dead on return. The union is allocated before
     /// either is freed, so it takes the slot of neither (§9, "Storage slots").
@@ -91,7 +91,7 @@ impl LoopMesh {
         let first_edge_loop = source.first_edge_loop;
         let union = self.alloc_empty_face(first_edge_loop);
         let union_face = self.faces.get_mut(union);
-        union_face.eflags = eflags;
+        union_face.eflags = eflags & !ElementFlags::SELECTED;
         union_face.normal = normal;
         // Swapped, not copied: a copy can allocate for text and sparse layers, and
         // `donor` has no more use for its values.
@@ -162,6 +162,10 @@ impl LoopMesh {
     /// overlapped by the union (§4.1.4). Callers that do not want the survivors
     /// must sweep them themselves — [`LoopMesh::dissolve_faces`] does, in its §5
     /// cleanup pass.
+    ///
+    /// The union copies the first face's per-face attributes, stored normal and
+    /// flags except selection, so it is always created unselected. An adopted
+    /// double (§4.2) keeps its own.
     ///
     /// Constructing over the boundary — rather than chaining pairwise splices
     /// through the interior edges — is load-bearing, not a style choice (§9.1):
@@ -279,7 +283,7 @@ impl LoopMesh {
         let seed = self.faces.get(seed_face);
         let (seed_eflags, seed_normal) = (seed.eflags, seed.normal);
         let union_face = self.faces.get_mut(union);
-        union_face.eflags = seed_eflags;
+        union_face.eflags = seed_eflags & !ElementFlags::SELECTED;
         union_face.normal = seed_normal;
 
         let double = self.faces_join_find_double(union);
@@ -2193,6 +2197,36 @@ mod tests {
                 mesh.validate_topology();
             }
         }
+    }
+
+    /// `BMESH.md` §13, "What the example copy carries, exactly": the union of
+    /// either join takes every flag of the first face except selection.
+    #[test]
+    fn joined_union_copies_every_flag_but_selection() {
+        let copied = ElementFlags::HIDDEN
+            | ElementFlags::SMOOTH
+            | ElementFlags::TAG0
+            | ElementFlags::TAG1
+            | ElementFlags::TAG2;
+        let union_flags = |join: fn(&mut LoopMesh, [FaceKey; 2]) -> Option<FaceKey>| {
+            let mut mesh = LoopMesh::new();
+            let pair = build_folded_tri_pair(&mut mesh);
+            mesh.faces.get_mut(pair[0]).eflags = copied | ElementFlags::SELECTED;
+            let union = join(&mut mesh, pair).expect("pair joins");
+            mesh.face_flags(union)
+        };
+        let observed = [
+            union_flags(|mesh, [first, second]| {
+                let shared = mesh.loop_edge(mesh.face_first_loop(first));
+                mesh.faces_join_pair(first, second, shared)
+            }),
+            union_flags(|mesh, pair| mesh.faces_join_ex(&pair, FacesJoinDelete::Yes)),
+            union_flags(|mesh, pair| mesh.faces_join_ex(&pair, FacesJoinDelete::No)),
+        ];
+        assert_eq!(
+            observed, [copied; 3],
+            "pairwise join, then many-face join with and without delete"
+        );
     }
 
     /// The report-the-double form seeds the union's normal the same way.
