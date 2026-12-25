@@ -54,11 +54,12 @@ impl LoopMesh {
     ///
     /// Supports the default-parameter manifold-region path and the optional
     /// `use_verts` post-pass (§6). The merge is invoked in the §4.2
-    /// report-the-double form: when the union's perimeter coincides with a
-    /// pre-existing face's, the primitive keeps both and names the double,
-    /// and *this* operator kills the fresh union and reports the pre-existing
-    /// face in `region.out`. Knowing the double is not a formality — §5's
-    /// survivor detector prices it into the expected face count.
+    /// report-the-double form: when a pre-existing face has the union's
+    /// edges in the same cyclic order, the primitive keeps both and names
+    /// the double, and *this* operator kills the fresh union and reports the
+    /// pre-existing face in `region.out`. Knowing the double is not a
+    /// formality — §5's survivor detector prices it into the expected face
+    /// count.
     pub fn dissolve_faces(
         &mut self,
         faces: &[FaceKey],

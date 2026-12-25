@@ -1,9 +1,11 @@
 use crate::loopmesh::*;
 
 /// What [`LoopMesh::faces_join_report_double`] hands back: the union the join
-/// minted, plus the pre-existing face it coincides with, if any
-/// (`DISSOLVE_FACES.md` §4.2). Both faces are alive on return — resolving the
-/// overlap belongs to the caller.
+/// minted, plus its double, if any: another face with the same edges in the same
+/// cyclic order (`DISSOLVE_FACES.md` §4.2). Resolving the overlap belongs to the
+/// caller. The union is alive on return, and so is the double unless it is
+/// itself an input face, which takes a region not connected through its interior
+/// edges, and the join ran under [`FacesJoinDelete::No`] (§4.1.7, point 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FacesJoinOutcome {
     pub union: FaceKey,
@@ -191,8 +193,8 @@ impl LoopMesh {
 
         let (union, double, plan) = self.faces_join_build(faces, &region, CallingForm::Resolve)?;
 
-        // §4.2 — the *resolving* calling form: a pre-existing face carrying the
-        // union's corner cycle wins, and the fresh union is killed before any
+        // §4.2 — the *resolving* calling form: a pre-existing face with the
+        // union's edge cycle wins, and the fresh union is killed before any
         // deletion runs. Callers that need to see the double instead reach for
         // [`LoopMesh::faces_join_report_double`].
         let result = match double {
@@ -209,7 +211,7 @@ impl LoopMesh {
 
     /// The **many-input** face join in its §4.2 *report-the-double* calling form:
     /// the primitive keeps both faces and hands the caller the freshly-minted
-    /// union alongside any pre-existing face whose corner cycle coincides with
+    /// union alongside any pre-existing face whose edge cycle coincides with
     /// it. Resolving the overlap is then the caller's job — as is knowing that
     /// there *was* one, which is what [`LoopMesh::dissolve_faces`] needs for its
     /// §5 survivor arithmetic.
@@ -280,7 +282,7 @@ impl LoopMesh {
         union_face.eflags = seed_eflags;
         union_face.normal = seed_normal;
 
-        let double = self.faces_join_find_coincident_face(union);
+        let double = self.faces_join_find_double(union);
         // The per-loop transfer is skipped only where the pre-existing face is
         // *adopted* as the merge result (§9): it already carries its own
         // per-corner data, and the union it displaces is about to die. The mere
@@ -558,41 +560,47 @@ impl LoopMesh {
         }
     }
 
-    /// Search the radial cycle of `merged`'s first perimeter edge for a
-    /// pre-existing face whose corner cycle (vertex sequence) equals
-    /// `merged`'s corner cycle modulo rotation and reflection. Returns
-    /// the matching face if any, else `None`.
+    /// §4.2 — the union's double: the first other face, following the radial
+    /// cycle on from the union's loop on its first side, that has the union's
+    /// edges in the same cyclic order, in either direction. Only that side is
+    /// searched because a double is on every one.
     ///
-    /// A face that shares the merged face's entire perimeter must sit on
-    /// every one of those perimeter edges' radial cycles, so probing any
-    /// single such cycle enumerates all candidates. The full perimeter
-    /// match is then verified by comparing the candidate's vertex cycle
-    /// against `merged`'s as an ordered sequence (allowing rotation /
-    /// reversal).
-    fn faces_join_find_coincident_face(&self, merged: FaceKey) -> Option<FaceKey> {
-        let merged_perimeter = self.face_vert_keys(merged);
-        if merged_perimeter.is_empty() {
-            return None;
-        }
-
-        let first_loop = self.faces.get(merged).first_edge_loop;
-        let probe_edge = self.loops.get(first_loop).edge;
-        if probe_edge.is_null() {
-            return None;
-        }
-
-        let mut radial = self.radial_loops(probe_edge);
-        while let Some(loop_key) = radial.next(self) {
-            let candidate = self.loops.get(loop_key).face;
-            if candidate == merged {
-                continue;
-            }
-            let candidate_perimeter = self.face_vert_keys(candidate);
-            if vertex_cycles_coincide(&merged_perimeter, &candidate_perimeter) {
+    /// Edges are compared, not vertices: where two edges join one pair of
+    /// vertices, a face over the other edge is no double, and may be an input
+    /// face the join is about to delete.
+    fn faces_join_find_double(&self, union: FaceKey) -> Option<FaceKey> {
+        let union_loop = self.face_first_loop(union);
+        let mut candidate_loop = self.loop_radial_next(union_loop);
+        while candidate_loop != union_loop {
+            let candidate = self.loop_face(candidate_loop);
+            if self.face_len(candidate) == self.face_len(union)
+                && self.loop_edge_cycles_match(union_loop, candidate_loop)
+            {
                 return Some(candidate);
             }
+            candidate_loop = self.loop_radial_next(candidate_loop);
         }
         None
+    }
+
+    /// Whether the faces of two loops on one edge have the same edges all the
+    /// way round. The faces must have the same number of corners.
+    fn loop_edge_cycles_match(&self, loop_a: LoopKey, loop_b: LoopKey) -> bool {
+        let same_direction = self.loop_vertex(loop_a) == self.loop_vertex(loop_b);
+        let mut cursor_a = self.loop_next(loop_a);
+        let mut cursor_b = loop_b;
+        while cursor_a != loop_a {
+            cursor_b = if same_direction {
+                self.loop_next(cursor_b)
+            } else {
+                self.loop_prev(cursor_b)
+            };
+            if self.loop_edge(cursor_a) != self.loop_edge(cursor_b) {
+                return false;
+            }
+            cursor_a = self.loop_next(cursor_a);
+        }
+        true
     }
 }
 
@@ -636,32 +644,6 @@ struct FacesJoinPlan {
     winding_seed: Option<(EdgeKey, VertexKey)>,
     kill_edges: smallvec::SmallVec<[EdgeKey; 8]>,
     kill_verts: smallvec::SmallVec<[VertexKey; 4]>,
-}
-
-/// True iff `cycle_a` and `cycle_b` are the same cyclic vertex sequence
-/// modulo rotation and reflection. Used by §4.2 double-face detection
-/// to decide whether the merged face duplicates a pre-existing face's
-/// perimeter.
-fn vertex_cycles_coincide(cycle_a: &[VertexKey], cycle_b: &[VertexKey]) -> bool {
-    let n = cycle_a.len();
-    if n == 0 || n != cycle_b.len() {
-        return false;
-    }
-    let start_indices: smallvec::SmallVec<[usize; 4]> = cycle_b
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| **v == cycle_a[0])
-        .map(|(i, _)| i)
-        .collect();
-    for start in start_indices {
-        if (0..n).all(|i| cycle_b[(start + i) % n] == cycle_a[i]) {
-            return true;
-        }
-        if (0..n).all(|i| cycle_b[(start + n - i) % n] == cycle_a[i]) {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -910,7 +892,7 @@ mod tests {
         assert_eq!(
             outcome.double,
             Some(f_shadow),
-            "the pre-existing hexagon coincides with the union's corner cycle"
+            "the pre-existing hexagon coincides with the union's edge cycle"
         );
         assert!(
             mesh.face_keys().contains(&outcome.union),
@@ -1987,7 +1969,7 @@ mod tests {
         assert_eq!(
             outcome.double,
             Some(f_shadow),
-            "the pre-existing hexagon coincides with the union's corner cycle"
+            "the pre-existing hexagon coincides with the union's edge cycle"
         );
         assert_ne!(
             outcome.union, f_shadow,
@@ -2051,6 +2033,102 @@ mod tests {
         );
 
         mesh.validate_topology();
+    }
+
+    /// The unit square's corners and its four sides, side `i` running from
+    /// corner `i`, plus a second edge between corners 2 and 3.
+    fn build_square_with_parallel_edge(
+        mesh: &mut LoopMesh,
+    ) -> ([VertexKey; 4], [EdgeKey; 4], EdgeKey) {
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .map(|(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.0)));
+        let sides = [0, 1, 2, 3].map(|i| {
+            mesh.create_edge(
+                [corners[i], corners[(i + 1) % 4]],
+                EdgeCreateFlags::NO_DUPLICATE,
+            )
+        });
+        let parallel = mesh.create_edge([corners[2], corners[3]], EdgeCreateFlags::NONE);
+        (corners, sides, parallel)
+    }
+
+    /// §4.2: a quad over the union's vertices is not its double when it takes
+    /// the other of two edges between corners 2 and 3. Both faces stay.
+    #[test]
+    fn faces_join_face_over_a_parallel_edge_is_no_double() {
+        let build = |mesh: &mut LoopMesh| {
+            let (v, [e_01, e_12, e_23, e_30], parallel) = build_square_with_parallel_edge(mesh);
+            let e_02 = mesh.create_edge([v[0], v[2]], EdgeCreateFlags::NO_DUPLICATE);
+            let quad = mesh.face_create(&v, &[e_01, e_12, parallel, e_30], FaceCreateFlags::NONE);
+            let triangles = [
+                mesh.face_create(
+                    &[v[0], v[1], v[2]],
+                    &[e_01, e_12, e_02],
+                    FaceCreateFlags::NONE,
+                ),
+                mesh.face_create(
+                    &[v[0], v[2], v[3]],
+                    &[e_02, e_23, e_30],
+                    FaceCreateFlags::NONE,
+                ),
+            ];
+            (quad, triangles)
+        };
+
+        let mut mesh = LoopMesh::new();
+        let (quad, triangles) = build(&mut mesh);
+        let union = mesh.faces_join(&triangles).expect("the triangles join");
+        assert_ne!(union, quad);
+        assert_eq!(mesh.face_count(), 2);
+        assert!(mesh.face_keys().contains(&union) && mesh.face_keys().contains(&quad));
+        mesh.validate_topology();
+
+        let mut mesh = LoopMesh::new();
+        let (_, triangles) = build(&mut mesh);
+        let outcome = mesh
+            .faces_join_report_double(&triangles)
+            .expect("the triangles join");
+        assert_eq!(outcome.double, None);
+    }
+
+    /// §4.2: a quad and the two triangles that fill the gap between its side and
+    /// the edge parallel to it. The union has the quad's vertices, but the quad's
+    /// own side is interior, so the join deletes the quad and returns the union.
+    #[test]
+    fn faces_join_input_face_over_the_unions_vertices_is_no_double() {
+        let build = |mesh: &mut LoopMesh| {
+            let (v, sides, parallel) = build_square_with_parallel_edge(mesh);
+            let centre = mesh.create_vertex(Vec3::new(0.5, 1.0, 0.5));
+            let spoke_2 = mesh.create_edge([v[2], centre], EdgeCreateFlags::NO_DUPLICATE);
+            let spoke_3 = mesh.create_edge([v[3], centre], EdgeCreateFlags::NO_DUPLICATE);
+            [
+                mesh.face_create(&v, &sides, FaceCreateFlags::NONE),
+                mesh.face_create(
+                    &[v[3], v[2], centre],
+                    &[sides[2], spoke_2, spoke_3],
+                    FaceCreateFlags::NONE,
+                ),
+                mesh.face_create(
+                    &[v[2], v[3], centre],
+                    &[parallel, spoke_3, spoke_2],
+                    FaceCreateFlags::NONE,
+                ),
+            ]
+        };
+
+        let mut mesh = LoopMesh::new();
+        let region = build(&mut mesh);
+        let union = mesh.faces_join(&region).expect("the three faces join");
+        assert_eq!(mesh.face_keys().as_slice(), [union]);
+        assert_eq!((mesh.vertex_count(), mesh.edge_count()), (4, 4));
+        mesh.validate_topology();
+
+        let mut mesh = LoopMesh::new();
+        let region = build(&mut mesh);
+        let outcome = mesh
+            .faces_join_report_double(&region)
+            .expect("the three faces join");
+        assert_eq!(outcome.double, None);
     }
 
     /// Two triangles sharing the edge `p0–p1` on the y axis: `flat` lies in
