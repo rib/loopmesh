@@ -1,425 +1,556 @@
-use super::cdt::{triangulate, CdtInput, CdtProvider, CdtTriangulation, SpadeCdt};
+use super::cdt::{constrained_delaunay, CdtError};
 use glam::DVec2;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
 
-fn boundary_only(points: Vec<DVec2>) -> CdtInput {
-    let boundary = (0..points.len()).collect();
-    CdtInput {
-        points,
-        boundary,
-        holes: Vec::new(),
-        edges: Vec::new(),
-    }
+const AREA_TOLERANCE: f64 = 1e-9;
+
+fn places<const COUNT: usize>(coordinates: [[f64; 2]; COUNT]) -> Vec<DVec2> {
+    coordinates.map(DVec2::from).to_vec()
 }
 
-/// Set of undirected edges present in the output, as sorted index pairs.
-fn output_edges(result: &CdtTriangulation) -> HashSet<(usize, usize)> {
-    let mut edges = HashSet::new();
-    for triangle in &result.triangles {
-        let [a, b, c] = triangle.vertices;
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            edges.insert((u.min(v), u.max(v)));
-        }
-    }
-    edges
-}
-
-fn constraint_present(result: &CdtTriangulation, from: usize, to: usize) -> bool {
-    output_edges(result).contains(&(from.min(to), from.max(to)))
-}
-
-/// Total area of the output triangles (input-indexed, |signed area| summed).
-fn total_area(points: &[DVec2], result: &CdtTriangulation) -> f64 {
-    result
-        .triangles
+fn loop_sides(corners: &[u32]) -> Vec<[u32; 2]> {
+    let next_corners = corners.iter().cycle().skip(1);
+    corners
         .iter()
-        .map(|triangle| {
-            let [a, b, c] = triangle.vertices;
-            let pa = points[a];
-            let pb = points[b];
-            let pc = points[c];
-            ((pb - pa).perp_dot(pc - pa)).abs() * 0.5
-        })
+        .zip(next_corners)
+        .map(|(&from, &to)| [from, to])
+        .collect()
+}
+
+fn both_ways(edges: &[[u32; 2]]) -> Vec<[u32; 2]> {
+    edges
+        .iter()
+        .flat_map(|&[from, to]| [[from, to], [to, from]])
+        .collect()
+}
+
+fn undirected([from, to]: [u32; 2]) -> [u32; 2] {
+    [from.min(to), from.max(to)]
+}
+
+fn directed_edges(triangles: &[[u32; 3]]) -> Vec<[u32; 2]> {
+    triangles
+        .iter()
+        .flat_map(|&[a, b, c]| [[a, b], [b, c], [c, a]])
+        .collect()
+}
+
+fn undirected_edges(triangles: &[[u32; 3]]) -> HashSet<[u32; 2]> {
+    directed_edges(triangles)
+        .into_iter()
+        .map(undirected)
+        .collect()
+}
+
+fn signed_area(points: &[DVec2], triangle: [u32; 3]) -> f64 {
+    let [a, b, c] = triangle.map(|corner| points[corner as usize]);
+    (b - a).perp_dot(c - a) / 2.0
+}
+
+fn total_area(points: &[DVec2], triangles: &[[u32; 3]]) -> f64 {
+    triangles
+        .iter()
+        .map(|&triangle| signed_area(points, triangle).abs())
         .sum()
 }
 
-fn point_in_triangle(points: &[DVec2], triangle: [usize; 3], probe: DVec2) -> bool {
-    let [a, b, c] = triangle;
-    let pa = points[a];
-    let pb = points[b];
-    let pc = points[c];
-    let d1 = (probe - pa).perp_dot(pb - pa);
-    let d2 = (probe - pb).perp_dot(pc - pb);
-    let d3 = (probe - pc).perp_dot(pa - pc);
-    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(has_neg && has_pos)
+fn covers(points: &[DVec2], triangle: [u32; 3], probe: DVec2) -> bool {
+    let corners = triangle.map(|corner| points[corner as usize]);
+    let turns = [0, 1, 2].map(|start| {
+        let (from, to) = (corners[start], corners[(start + 1) % 3]);
+        (to - from).perp_dot(probe - from)
+    });
+    turns.iter().all(|&turn| turn >= 0.0) || turns.iter().all(|&turn| turn <= 0.0)
 }
 
-#[test]
-fn convex_square_triangulates_to_two_triangles() {
-    let points = vec![
-        DVec2::new(0.0, 0.0),
-        DVec2::new(2.0, 0.0),
-        DVec2::new(2.0, 2.0),
-        DVec2::new(0.0, 2.0),
-    ];
-    let input = boundary_only(points.clone());
-    let result = triangulate(&input).expect("square triangulates");
-
-    assert_eq!(result.triangles.len(), 2);
-    assert_eq!(result.vertices, vec![0, 1, 2, 3]);
-
-    // Every boundary constraint edge survives.
-    for (from, to) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
-        assert!(
-            constraint_present(&result, from, to),
-            "boundary edge {from}-{to} missing"
-        );
-    }
-
-    // Full coverage, no drift.
-    assert!((total_area(&points, &result) - 4.0).abs() < 1e-9);
+/// The points of `cells` by `cells` unit squares, in rows from the lowest.
+fn grid_points(cells: u32, place: impl Fn(DVec2) -> DVec2) -> Vec<DVec2> {
+    (0..=cells)
+        .flat_map(|row| (0..=cells).map(move |column| [column, row]))
+        .map(|[column, row]| place(DVec2::new(f64::from(column), f64::from(row))))
+        .collect()
 }
 
-#[test]
-fn forced_diagonal_constraint_appears() {
-    // A square whose diagonal 0-2 is forced as a free constraint edge. The
-    // unconstrained Delaunay diagonal for a square is ambiguous; forcing it
-    // pins the result.
-    let points = vec![
-        DVec2::new(0.0, 0.0),
-        DVec2::new(4.0, 0.0),
-        DVec2::new(4.0, 4.0),
-        DVec2::new(0.0, 4.0),
-    ];
-    let mut input = boundary_only(points.clone());
-    input.edges.push([0, 2]);
-
-    let result = triangulate(&input).expect("constrained square triangulates");
-    assert!(
-        constraint_present(&result, 0, 2),
-        "forced diagonal 0-2 not present"
-    );
-    assert!((total_area(&points, &result) - 16.0).abs() < 1e-9);
+fn grid_index(cells: u32, column: u32, row: u32) -> u32 {
+    row * (cells + 1) + column
 }
 
-#[test]
-fn polygon_with_hole_excludes_hole_interior() {
-    // 6x6 outer square, 2x2 hole centred at (3,3).
-    let points = vec![
-        // outer 0..4
-        DVec2::new(0.0, 0.0),
-        DVec2::new(6.0, 0.0),
-        DVec2::new(6.0, 6.0),
-        DVec2::new(0.0, 6.0),
-        // hole 4..8
-        DVec2::new(2.0, 2.0),
-        DVec2::new(4.0, 2.0),
-        DVec2::new(4.0, 4.0),
-        DVec2::new(2.0, 4.0),
-    ];
-    let input = CdtInput {
-        points: points.clone(),
-        boundary: vec![0, 1, 2, 3],
-        holes: vec![vec![4, 5, 6, 7]],
-        edges: Vec::new(),
-    };
-    let result = triangulate(&input).expect("holed polygon triangulates");
+fn grid_border(cells: u32) -> Vec<[u32; 2]> {
+    let bottom = (0..cells).map(|step| grid_index(cells, step, 0));
+    let right = (0..cells).map(|step| grid_index(cells, cells, step));
+    let top = (0..cells).map(|step| grid_index(cells, cells - step, cells));
+    let left = (0..cells).map(|step| grid_index(cells, 0, cells - step));
+    let corners: Vec<u32> = bottom.chain(right).chain(top).chain(left).collect();
+    loop_sides(&corners)
+}
 
-    // Area = outer (36) minus hole (4) = 32, proving the hole is carved out
-    // with no gaps elsewhere.
-    assert!(
-        (total_area(&points, &result) - 32.0).abs() < 1e-9,
-        "area {} != 32",
-        total_area(&points, &result)
-    );
+/// Check that an edge given both ways inside a 6 by 6 square of points leaves it covered.
+#[track_caller]
+fn assert_kept_inside(kept: &[[u32; 2]]) {
+    let points = grid_points(6, |at| at);
+    let sides = [grid_border(6), both_ways(kept)].concat();
+    let triangles = constrained_delaunay(&points, &sides, &[]).expect("the grid is covered");
 
-    // No triangle covers the hole centre.
-    let centre = DVec2::new(3.0, 3.0);
-    for triangle in &result.triangles {
-        assert!(
-            !point_in_triangle(&points, triangle.vertices, centre),
-            "a triangle covers the hole interior"
-        );
-    }
-
-    // Every hole-boundary constraint survives.
-    for (from, to) in [(4, 5), (5, 6), (6, 7), (7, 4)] {
-        assert!(
-            constraint_present(&result, from, to),
-            "hole edge {from}-{to} missing"
-        );
-    }
-
-    // No positional drift: every output index is an input index.
-    for &index in &result.vertices {
-        assert!(index < points.len());
+    let area = total_area(&points, &triangles);
+    assert!((area - 36.0).abs() < AREA_TOLERANCE, "area {area} != 36");
+    assert_eq!(triangles.len(), 72);
+    let used: HashSet<u32> = triangles.iter().flatten().copied().collect();
+    assert_eq!(used.len(), 49, "every point is used");
+    let edges = undirected_edges(&triangles);
+    for &edge in kept {
+        assert!(edges.contains(&undirected(edge)), "{edge:?} is missing");
     }
 }
 
 #[test]
-fn nonconvex_polygon_covered_without_overflow() {
-    // An L-shaped (non-convex) hexagon. Its area is 12 - the convex hull area
-    // would be 16, so a correct CDT must exclude the reflex notch.
-    let points = vec![
-        DVec2::new(0.0, 0.0),
-        DVec2::new(4.0, 0.0),
-        DVec2::new(4.0, 2.0),
-        DVec2::new(2.0, 2.0),
-        DVec2::new(2.0, 4.0),
-        DVec2::new(0.0, 4.0),
-    ];
-    let input = boundary_only(points.clone());
-    let result = triangulate(&input).expect("L-shape triangulates");
-
-    assert!(
-        (total_area(&points, &result) - 12.0).abs() < 1e-9,
-        "area {} != 12 (notch not excluded?)",
-        total_area(&points, &result)
-    );
-
-    // The reflex corner (3,3) lies outside the L; no triangle should cover it.
-    let notch = DVec2::new(3.0, 3.0);
-    for triangle in &result.triangles {
-        assert!(!point_in_triangle(&points, triangle.vertices, notch));
-    }
-
-    for (from, to) in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0)] {
-        assert!(constraint_present(&result, from, to));
-    }
+fn an_edge_between_inner_points_does_not_end_the_region() {
+    assert_kept_inside(&[[grid_index(6, 2, 2), grid_index(6, 4, 3)]]);
 }
 
 #[test]
-fn degenerate_inputs_return_none() {
-    // Fewer than three points.
-    let two = boundary_only(vec![DVec2::new(0.0, 0.0), DVec2::new(1.0, 0.0)]);
-    assert!(triangulate(&two).is_none());
+fn a_seam_that_ends_inside_does_not_end_the_region() {
+    let seam = [0, 1, 2].map(|row| [grid_index(6, 2, row), grid_index(6, 2, row + 1)]);
+    assert_kept_inside(&seam);
+}
 
-    let one = boundary_only(vec![DVec2::new(0.0, 0.0)]);
-    assert!(triangulate(&one).is_none());
+#[test]
+fn a_seam_across_does_not_end_the_region() {
+    let seam = [0, 1, 2, 3, 4, 5].map(|row| [grid_index(6, 2, row), grid_index(6, 2, row + 1)]);
+    assert_kept_inside(&seam);
+}
 
-    let none = boundary_only(Vec::new());
-    assert!(triangulate(&none).is_none());
+/// Check that a grid of squares gives back the diagonals it favours, whichever way they run.
+#[track_caller]
+fn assert_diagonals_stand(cells: u32, place: impl Fn(DVec2) -> DVec2) {
+    let points = grid_points(cells, place);
+    let border = grid_border(cells);
+    let missing = [false, true].map(|falling| {
+        let squares = (0..cells).flat_map(|row| (0..cells).map(move |column| [column, row]));
+        let diagonals: HashSet<[u32; 2]> = squares
+            .map(|[column, row]| {
+                let corner = |right, up| grid_index(cells, column + right, row + up);
+                if falling {
+                    [corner(1, 0), corner(0, 1)]
+                } else {
+                    [corner(0, 0), corner(1, 1)]
+                }
+            })
+            .collect();
+        let mut favoured: Vec<[u32; 2]> = diagonals.iter().copied().collect();
+        // One that names no point, taken before all or all but one of the diagonals.
+        favoured.push([0, points.len() as u32]);
+        let triangles = constrained_delaunay(&points, &border, &favoured).expect("a grid");
+        assert_eq!(triangles.len(), 2 * (cells * cells) as usize);
+        diagonals.difference(&undirected_edges(&triangles)).count()
+    });
+    assert_eq!(missing, [0, 0], "diagonals turned: rising, falling");
+}
 
-    // Three collinear points have no positive-area triangulation.
-    let collinear = boundary_only(vec![
-        DVec2::new(0.0, 0.0),
-        DVec2::new(1.0, 0.0),
-        DVec2::new(2.0, 0.0),
+#[test]
+fn favoured_diagonals_of_a_level_grid_stand() {
+    assert_diagonals_stand(4, |at| at);
+}
+
+#[test]
+fn favoured_diagonals_of_a_turned_and_rounded_grid_stand() {
+    let turn = DVec2::from_angle(37f64.to_radians());
+    assert_diagonals_stand(32, |at| turn.rotate(at).as_vec2().as_dvec2());
+}
+
+#[test]
+fn a_favoured_edge_is_turned_only_where_the_other_is_better() {
+    let made = [1e-5, 5.0].map(|height| {
+        let points = places([[0.0, 0.0], [1.0, 0.0], [0.5, height], [0.5, -height]]);
+        let sides = [[0, 3], [3, 1], [1, 2], [2, 0]];
+        constrained_delaunay(&points, &sides, &[[0, 1]])
+    });
+    let turned = vec![[0, 3, 2], [1, 2, 3]];
+    let standing = vec![[0, 1, 2], [0, 3, 1]];
+    assert_eq!(made, [Ok(turned), Ok(standing)]);
+}
+
+const SQUARE: [[f64; 2]; 4] = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+
+fn refusal(points: &[DVec2], sides: &[[u32; 2]]) -> Option<CdtError> {
+    constrained_delaunay(points, sides, &[]).err()
+}
+
+#[test]
+fn two_points_at_one_place_are_refused() {
+    let square = loop_sides(&[0, 1, 2, 3]);
+    let repeated = places([
+        [0.0, 0.0],
+        [4.0, 0.0],
+        [4.0, 4.0],
+        [0.0, 4.0],
+        [2.0, 2.0],
+        [4.0, 0.0],
     ]);
-    assert!(
-        triangulate(&collinear).is_none(),
-        "collinear cloud must yield no triangulation"
+    // Coordinates this near 0 are read as 0.
+    let nearly_repeated = places([
+        [0.0, 0.0],
+        [4.0, 0.0],
+        [4.0, 4.0],
+        [0.0, 4.0],
+        [1e-50, -1e-50],
+    ]);
+    let refused = [&repeated, &nearly_repeated].map(|points| refusal(points, &square));
+    let shared = |points| Some(CdtError::SharedPlace { points });
+    assert_eq!(refused, [shared([1, 5]), shared([0, 4])]);
+}
+
+#[test]
+fn a_point_on_a_side_is_refused() {
+    let points = places([
+        [0.0, 0.0],
+        [4.0, 0.0],
+        [4.0, 4.0],
+        [0.0, 4.0],
+        [3.0, 0.0],
+        [1.0, 0.0],
+    ]);
+    // The first side of each square is the one the points stand on.
+    let counter_clockwise = loop_sides(&[0, 1, 2, 3]);
+    let clockwise = loop_sides(&[1, 0, 3, 2]);
+    let refused = [counter_clockwise, clockwise].map(|sides| refusal(&points, &sides));
+    let on_side = |side, point| Some(CdtError::PointOnSide { side, point });
+    assert_eq!(refused, [on_side([0, 1], 5), on_side([1, 0], 4)]);
+
+    let collinear = places([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+    assert_eq!(
+        refusal(&collinear, &loop_sides(&[0, 1, 2])),
+        on_side([2, 0], 1)
     );
 }
 
 #[test]
-fn self_crossing_hole_loop_returns_none() {
-    // A square outer boundary plus a "bowtie" hole loop whose two diagonals
-    // cross each other: visiting 4 -> 5 -> 6 -> 7 in this order makes edges
-    // 4-5 and 6-7 the crossing diagonals of the bowtie. The hole loop is a
-    // self-intersecting constraint, which must fail cleanly rather than panic.
-    let points = vec![
-        DVec2::new(0.0, 0.0),
-        DVec2::new(6.0, 0.0),
-        DVec2::new(6.0, 6.0),
-        DVec2::new(0.0, 6.0),
-        // bowtie corners
-        DVec2::new(2.0, 2.0),
-        DVec2::new(4.0, 4.0),
-        DVec2::new(4.0, 2.0),
-        DVec2::new(2.0, 4.0),
-    ];
-    let input = CdtInput {
-        points,
-        boundary: vec![0, 1, 2, 3],
-        holes: vec![vec![4, 5, 6, 7]],
-        edges: Vec::new(),
+fn sides_that_cross_are_refused() {
+    let square = loop_sides(&[0, 1, 2, 3]);
+    let diagonals = [square.clone(), both_ways(&[[0, 2], [1, 3]])].concat();
+    let mut points = places(SQUARE);
+    let crossing_diagonals = refusal(&points, &diagonals);
+
+    points.extend(places([[1.0, 1.0], [3.0, 3.0], [3.0, 1.0], [1.0, 3.0]]));
+    let crossed_hole = [square, loop_sides(&[4, 5, 6, 7])].concat();
+    let crossing_hole = refusal(&points, &crossed_hole);
+
+    let crossing = |side| Some(CdtError::CrossingSide { side });
+    assert_eq!(
+        [crossing_diagonals, crossing_hole],
+        [crossing([1, 3]), crossing([6, 7])]
+    );
+}
+
+#[test]
+fn sides_that_are_no_sides_are_refused() {
+    let points = places(SQUARE);
+    let refused = [[1, 2], [1, 9], [9, 1], [2, 2]].map(|extra| {
+        let sides = [loop_sides(&[0, 1, 2, 3]), vec![extra]].concat();
+        refusal(&points, &sides)
+    });
+    let bad = |side| Some(CdtError::BadSide { side });
+    let repeated = Some(CdtError::RepeatedSide { side: [1, 2] });
+    assert_eq!(refused, [repeated, bad([1, 9]), bad([9, 1]), bad([2, 2])]);
+    assert_eq!(refusal(&[], &[[0, 1]]), bad([0, 1]));
+}
+
+#[test]
+fn coordinates_that_are_no_place_are_refused() {
+    let refused = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e61].map(|coordinate| {
+        [[coordinate, 1.0], [1.0, coordinate]].map(|place| {
+            let mut points = places(SQUARE);
+            points[2] = DVec2::from(place);
+            refusal(&points, &loop_sides(&[0, 1, 2, 3]))
+        })
+    });
+    assert_eq!(refused, [[Some(CdtError::BadPoint { point: 2 }); 2]; 4]);
+}
+
+#[test]
+fn sides_that_close_round_no_region_are_refused() {
+    let mut points = places(SQUARE);
+    points.extend(places([[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [1.0, 3.0]]));
+    let square = loop_sides(&[0, 1, 2, 3]);
+    let refused = [
+        square[..3].to_vec(),
+        loop_sides(&[3, 2, 1, 0]),
+        [square, loop_sides(&[4, 5, 6, 7])].concat(),
+        both_ways(&[[4, 6]]),
+        // Two points, there and back.
+        loop_sides(&[0, 1]),
+    ]
+    .map(|sides| refusal(&points, &sides));
+    assert_eq!(refused, [Some(CdtError::NotClosed); 5]);
+}
+
+/// Check that a region is covered once: its area, no triangle at any of `outside`, and each side on
+/// one triangle, that on its left.
+#[track_caller]
+fn assert_covered(
+    points: &[DVec2],
+    loops: &[&[u32]],
+    kept: &[[u32; 2]],
+    area: f64,
+    outside: &[[f64; 2]],
+) {
+    let mut sides = both_ways(kept);
+    sides.extend(loops.iter().flat_map(|corners| loop_sides(corners)));
+    let triangles = constrained_delaunay(points, &sides, &[]).expect("a region");
+
+    let covered = total_area(points, &triangles);
+    assert!(
+        (covered - area).abs() < AREA_TOLERANCE,
+        "area {covered} != {area}"
+    );
+    for &probe in outside {
+        let covering = triangles
+            .iter()
+            .find(|&&triangle| covers(points, triangle, DVec2::from(probe)));
+        assert_eq!(covering, None, "a triangle covers {probe:?}");
+    }
+    let mut uses: HashMap<[u32; 2], usize> = HashMap::new();
+    for edge in directed_edges(&triangles) {
+        *uses.entry(edge).or_default() += 1;
+    }
+    for &[from, to] in &sides {
+        assert_eq!(uses.get(&[from, to]), Some(&1), "side {from} to {to}");
+        if !sides.contains(&[to, from]) {
+            assert_eq!(uses.get(&[to, from]), None, "right of {from} to {to}");
+        }
+    }
+}
+
+#[test]
+fn a_square_is_covered() {
+    assert_covered(&places(SQUARE), &[&[0, 1, 2, 3]], &[], 16.0, &[]);
+}
+
+#[test]
+fn a_kept_diagonal_is_there() {
+    for diagonal in [[0, 2], [1, 3]] {
+        assert_covered(&places(SQUARE), &[&[0, 1, 2, 3]], &[diagonal], 16.0, &[]);
+    }
+}
+
+#[test]
+fn a_hole_is_not_covered() {
+    let points = places([
+        [0.0, 0.0],
+        [6.0, 0.0],
+        [6.0, 6.0],
+        [0.0, 6.0],
+        [2.0, 2.0],
+        [4.0, 2.0],
+        [4.0, 4.0],
+        [2.0, 4.0],
+    ]);
+    let loops: [&[u32]; 2] = [&[0, 1, 2, 3], &[7, 6, 5, 4]];
+    assert_covered(&points, &loops, &[], 32.0, &[[3.0, 3.0]]);
+}
+
+#[test]
+fn two_holes_are_not_covered() {
+    let points = places([
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 6.0],
+        [0.0, 6.0],
+        [1.5, 2.0],
+        [3.5, 2.0],
+        [3.5, 4.0],
+        [1.5, 4.0],
+        [6.5, 2.0],
+        [8.5, 2.0],
+        [8.5, 4.0],
+        [6.5, 4.0],
+    ]);
+    let loops: [&[u32]; 3] = [&[0, 1, 2, 3], &[7, 6, 5, 4], &[11, 10, 9, 8]];
+    assert_covered(&points, &loops, &[], 52.0, &[[2.5, 3.0], [7.5, 3.0]]);
+}
+
+#[test]
+fn a_notch_is_not_covered() {
+    let points = places([
+        [0.0, 0.0],
+        [4.0, 0.0],
+        [4.0, 2.0],
+        [2.0, 2.0],
+        [2.0, 4.0],
+        [0.0, 4.0],
+    ]);
+    let outline: [&[u32]; 1] = [&[0, 1, 2, 3, 4, 5]];
+    assert_covered(&points, &outline, &[], 12.0, &[[3.0, 3.0], [2.5, 2.5]]);
+}
+
+#[test]
+fn an_island_in_a_hole_is_covered() {
+    let points = places([
+        [0.0, 0.0],
+        [6.0, 0.0],
+        [6.0, 6.0],
+        [0.0, 6.0],
+        [1.0, 1.0],
+        [5.0, 1.0],
+        [5.0, 5.0],
+        [1.0, 5.0],
+        [2.0, 2.0],
+        [4.0, 2.0],
+        [4.0, 4.0],
+        [2.0, 4.0],
+    ]);
+    let loops: [&[u32]; 3] = [&[0, 1, 2, 3], &[7, 6, 5, 4], &[8, 9, 10, 11]];
+    let in_the_hole = [[1.5, 3.0], [4.5, 3.0], [3.0, 1.5], [3.0, 4.5]];
+    assert_covered(&points, &loops, &[], 24.0, &in_the_hole);
+}
+
+#[test]
+fn a_hole_may_meet_the_border_at_a_point() {
+    let points = places([
+        [0.0, 0.0],
+        [2.0, 0.0],
+        [4.0, 0.0],
+        [4.0, 4.0],
+        [0.0, 4.0],
+        [3.0, 2.0],
+        [1.0, 2.0],
+    ]);
+    let loops: [&[u32]; 2] = [&[0, 1, 2, 3, 4], &[1, 6, 5]];
+    assert_covered(&points, &loops, &[], 14.0, &[[2.0, 1.0], [2.0, 1.9]]);
+}
+
+#[test]
+fn a_point_outside_the_region_is_in_no_triangle() {
+    let mut points = places(SQUARE);
+    points.extend(places([[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [1.0, 3.0]]));
+    points.extend(places([[2.0, 2.0], [7.0, 2.0], [0.5, 2.0]]));
+    let sides = [loop_sides(&[0, 1, 2, 3]), loop_sides(&[7, 6, 5, 4])].concat();
+    let triangles = constrained_delaunay(&points, &sides, &[]).expect("a region");
+    let mut used: Vec<u32> = triangles.into_iter().flatten().collect();
+    used.sort_unstable();
+    used.dedup();
+    assert_eq!(used, [0, 1, 2, 3, 4, 5, 6, 7, 10]);
+}
+
+#[test]
+fn no_sides_give_no_triangles() {
+    let made = [places(SQUARE), places([[1.0, 2.0]]), Vec::new()]
+        .map(|points| constrained_delaunay(&points, &[], &[[0, 2]]));
+    assert_eq!(made, [Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new())]);
+}
+
+#[test]
+fn a_favoured_edge_that_cannot_be_is_left_out() {
+    let points = places(SQUARE);
+    let sides = [loop_sides(&[0, 1, 2, 3]), both_ways(&[[0, 2]])].concat();
+    let halves = vec![[0, 1, 2], [0, 2, 3]];
+    let made = constrained_delaunay(&points, &sides, &[[1, 3], [0, 9], [9, 0], [1, 1]]);
+    assert_eq!(made, Ok(halves));
+}
+
+#[test]
+fn favoured_edges_are_taken_in_order_and_through_points() {
+    let points = places(SQUARE);
+    let sides = loop_sides(&[0, 1, 2, 3]);
+    for favoured in [[[1, 3], [0, 2]], [[0, 2], [1, 3]]] {
+        let made = constrained_delaunay(&points, &sides, &favoured);
+        assert_eq!(made, Ok(vec![[0, 1, 2], [0, 2, 3]]), "{favoured:?}");
+    }
+
+    let points = grid_points(2, |at| at);
+    for diagonal in [[0, 8], [2, 6]] {
+        let made = constrained_delaunay(&points, &grid_border(2), &[diagonal]).expect("a grid");
+        let edges = undirected_edges(&made);
+        for end in diagonal {
+            assert!(edges.contains(&undirected([end, 4])), "{end} to the middle");
+        }
+    }
+}
+
+#[test]
+fn triangles_are_in_order() {
+    let points = grid_points(4, |at| at);
+    let triangles = constrained_delaunay(&points, &grid_border(4), &[]).expect("a grid");
+    let clockwise = triangles
+        .iter()
+        .filter(|&&triangle| signed_area(&points, triangle) <= 0.0);
+    assert_eq!(clockwise.count(), 0, "clockwise triangles");
+    let not_from_lowest = triangles.iter().filter(|&&[a, b, c]| a > b || a > c);
+    assert_eq!(not_from_lowest.count(), 0, "triangles not from the lowest");
+    assert!(triangles.is_sorted(), "{triangles:?}");
+}
+
+/// Points in no order in a square, and a triangulation of them that is far from Delaunay: each
+/// point put in turn into the triangle it falls in.
+fn badly_cut_square(count: usize) -> (Vec<DVec2>, Vec<[u32; 3]>) {
+    const EXTENT: u64 = 1024;
+    let extent = EXTENT as f64;
+    let mut points = places([[0.0, 0.0], [extent, 0.0], [extent, extent], [0.0, extent]]);
+    let mut triangles = vec![[0, 1, 2], [0, 2, 3]];
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next_coordinate = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state >> 32) % (EXTENT - 1) + 1) as f64
     };
+    while points.len() < count {
+        let new = points.len() as u32;
+        points.push(DVec2::new(next_coordinate(), next_coordinate()));
+        let holding = triangles.iter().position(|&[a, b, c]| {
+            let parts = [[a, b, new], [b, c, new], [c, a, new]];
+            parts.iter().all(|&part| signed_area(&points, part) > 0.0)
+        });
+        // One that falls on an edge is left out.
+        let Some(holding) = holding else {
+            points.pop();
+            continue;
+        };
+        let [a, b, c] = triangles.swap_remove(holding);
+        triangles.extend([[a, b, new], [b, c, new], [c, a, new]]);
+    }
+    (points, triangles)
+}
+
+/// How many edges between two triangles have opposite angles that add to more than they may.
+fn edges_left_to_turn(points: &[DVec2], triangles: &[[u32; 3]]) -> usize {
+    let mut opposite_angles: HashMap<[u32; 2], Vec<f64>> = HashMap::new();
+    for &[a, b, c] in triangles {
+        for [from, to, apex] in [[a, b, c], [b, c, a], [c, a, b]] {
+            let [from_place, to_place, apex_place] =
+                [from, to, apex].map(|corner| points[corner as usize]);
+            let (toward_from, toward_to) = (from_place - apex_place, to_place - apex_place);
+            let angle = toward_from
+                .perp_dot(toward_to)
+                .atan2(toward_from.dot(toward_to));
+            let angles = opposite_angles.entry(undirected([from, to])).or_default();
+            angles.push(angle);
+        }
+    }
+    opposite_angles
+        .values()
+        .filter(|angles| angles.len() == 2 && angles.iter().sum::<f64>() > PI + 1e-4 + 1e-9)
+        .count()
+}
+
+#[test]
+fn points_in_no_order_are_left_with_no_edge_to_turn() {
+    let (points, cut) = badly_cut_square(200);
+    let badly_placed = edges_left_to_turn(&points, &cut);
     assert!(
-        triangulate(&input).is_none(),
-        "self-crossing hole loop must yield None, not panic"
+        badly_placed > 50,
+        "staging: {badly_placed} are badly placed"
     );
-}
 
-#[test]
-fn crossing_free_constraints_return_none() {
-    // Two free constraint edges across a square that cross each other in the
-    // interior (0-2 and 1-3 are the two diagonals). The second one cannot be
-    // inserted without intersecting the first constraint, so the whole
-    // triangulation fails cleanly.
-    let points = vec![
-        DVec2::new(0.0, 0.0),
-        DVec2::new(4.0, 0.0),
-        DVec2::new(4.0, 4.0),
-        DVec2::new(0.0, 4.0),
-    ];
-    let mut input = boundary_only(points);
-    input.edges.push([0, 2]);
-    input.edges.push([1, 3]);
-    assert!(
-        triangulate(&input).is_none(),
-        "crossing free constraints must yield None, not panic"
-    );
-}
+    let sides = loop_sides(&[0, 1, 2, 3]);
+    let favoured: Vec<[u32; 2]> = undirected_edges(&cut).into_iter().collect();
+    let first = constrained_delaunay(&points, &sides, &favoured).expect("a square");
+    assert_eq!(first.len(), 2 * 200 - 2 - 4);
+    assert_eq!(edges_left_to_turn(&points, &first), 0);
 
-#[test]
-fn two_disjoint_holes_both_excluded() {
-    // 10x6 outer rectangle with two separate 2x2 holes: one on the left,
-    // centred at (2.5, 3), one on the right, centred at (7.5, 3). The
-    // flood-fill's parity logic has to flip in and back out twice, once per
-    // hole, independently — the single-hole test cannot exercise that.
-    let points = vec![
-        // outer 0..4
-        DVec2::new(0.0, 0.0),
-        DVec2::new(10.0, 0.0),
-        DVec2::new(10.0, 6.0),
-        DVec2::new(0.0, 6.0),
-        // left hole 4..8, centred at (2.5, 3)
-        DVec2::new(1.5, 2.0),
-        DVec2::new(3.5, 2.0),
-        DVec2::new(3.5, 4.0),
-        DVec2::new(1.5, 4.0),
-        // right hole 8..12, centred at (7.5, 3)
-        DVec2::new(6.5, 2.0),
-        DVec2::new(8.5, 2.0),
-        DVec2::new(8.5, 4.0),
-        DVec2::new(6.5, 4.0),
-    ];
-    let input = CdtInput {
-        points: points.clone(),
-        boundary: vec![0, 1, 2, 3],
-        holes: vec![vec![4, 5, 6, 7], vec![8, 9, 10, 11]],
-        edges: Vec::new(),
-    };
-    let result = triangulate(&input).expect("two-holed polygon triangulates");
-
-    // Area = outer (60) minus two 2x2 holes (4 each) = 52. A parity bug that
-    // fails to re-enter "outside" after the first hole would mis-fill the
-    // second, throwing this off.
-    let area = total_area(&points, &result);
-    assert!((area - 52.0).abs() < 1e-9, "area {area} != 52");
-
-    // A probe inside each hole hits no triangle.
-    let left_centre = DVec2::new(2.5, 3.0);
-    let right_centre = DVec2::new(7.5, 3.0);
-    for triangle in &result.triangles {
-        assert!(
-            !point_in_triangle(&points, triangle.vertices, left_centre),
-            "a triangle covers the left hole interior"
-        );
-        assert!(
-            !point_in_triangle(&points, triangle.vertices, right_centre),
-            "a triangle covers the right hole interior"
-        );
-    }
-
-    // Both holes' boundary edges survive as constraints.
-    for (from, to) in [(4, 5), (5, 6), (6, 7), (7, 4)] {
-        assert!(
-            constraint_present(&result, from, to),
-            "left hole edge {from}-{to} missing"
-        );
-    }
-    for (from, to) in [(8, 9), (9, 10), (10, 11), (11, 8)] {
-        assert!(
-            constraint_present(&result, from, to),
-            "right hole edge {from}-{to} missing"
-        );
-    }
-}
-
-#[test]
-fn edge_net_with_no_boundary_carves_no_region() {
-    // A free edge-net with no enclosing boundary loop. Per the input contract,
-    // free edges are forced into the triangulation but "do not by themselves
-    // bound a region". With nothing to mark interior, the parity flood-fill
-    // leaves every face outside, so no faces are emitted and `triangulate`
-    // reports no region (`None`) rather than dumping the unbounded convex hull.
-    // Fill operators always supply a boundary; an edge-net alone bounds nothing.
-    let points = vec![
-        DVec2::new(0.0, 0.0),
-        DVec2::new(4.0, 0.0),
-        DVec2::new(4.0, 4.0),
-        DVec2::new(0.0, 4.0),
-    ];
-    let input = CdtInput {
-        points,
-        boundary: Vec::new(),
-        holes: Vec::new(),
-        edges: vec![[0, 2]],
-    };
-    assert!(
-        triangulate(&input).is_none(),
-        "an edge-net with no boundary bounds no region, so triangulate returns None"
-    );
-}
-
-#[test]
-fn coincident_input_points_collapse_cleanly() {
-    // A unit-square boundary whose corner (4,0) is supplied twice: index 1 and
-    // index 4 share a position. spade collapses them onto one handle. The
-    // triangulation must still cover the square, never reference the same input
-    // index twice in a triangle, never reference both collapsed indices in the
-    // same triangle, and never panic (exercising the degenerate-triple skip).
-    let points = vec![
-        DVec2::new(0.0, 0.0),
-        DVec2::new(4.0, 0.0),
-        DVec2::new(4.0, 4.0),
-        DVec2::new(0.0, 4.0),
-        DVec2::new(4.0, 0.0), // duplicate position of index 1
-    ];
-    let input = CdtInput {
-        points: points.clone(),
-        boundary: vec![0, 1, 2, 3],
-        holes: Vec::new(),
-        edges: Vec::new(),
-    };
-    let result = triangulate(&input).expect("coincident-cornered square triangulates");
-
-    // Still a full, gap-free covering of the 4x4 square.
-    let area = total_area(&points, &result);
-    assert!((area - 16.0).abs() < 1e-9, "area {area} != 16");
-
-    // No triangle references one input index twice, and none references both
-    // collapsed indices (1 and 4) — they are the same point, which would be a
-    // zero-width triangle.
-    for triangle in &result.triangles {
-        let [a, b, c] = triangle.vertices;
-        assert!(a != b && b != c && a != c, "degenerate triple {a},{b},{c}");
-        let touches_one = a == 1 || b == 1 || c == 1;
-        let touches_four = a == 4 || b == 4 || c == 4;
-        assert!(
-            !(touches_one && touches_four),
-            "triangle {a},{b},{c} spans both coincident corners"
-        );
-    }
-
-    // Output vertex set: ascending, all valid input indices, and the corner is
-    // represented by exactly one of the two coincident indices, not both.
-    assert!(result.vertices.windows(2).all(|w| w[0] < w[1]));
-    for &index in &result.vertices {
-        assert!(index < points.len());
-    }
-    let has_one = result.vertices.contains(&1);
-    let has_four = result.vertices.contains(&4);
-    assert!(
-        has_one ^ has_four,
-        "exactly one of the coincident corner indices should survive (1={has_one}, 4={has_four})"
-    );
-}
-
-#[test]
-fn provider_default_matches_free_function() {
-    let points = vec![
-        DVec2::new(0.0, 0.0),
-        DVec2::new(2.0, 0.0),
-        DVec2::new(1.0, 2.0),
-    ];
-    let input = boundary_only(points);
-    let direct = triangulate(&input).unwrap();
-    let via_provider = SpadeCdt.triangulate(&input).unwrap();
-    assert_eq!(direct.triangles.len(), via_provider.triangles.len());
-    assert_eq!(direct.vertices, via_provider.vertices);
+    let second = constrained_delaunay(&points, &sides, &favoured);
+    assert_eq!(second.as_ref(), Ok(&first), "a second call");
+    let own_edges: Vec<[u32; 2]> = undirected_edges(&first).into_iter().collect();
+    let from_its_own = constrained_delaunay(&points, &sides, &own_edges);
+    assert_eq!(from_its_own, Ok(first), "favouring the first's edges");
 }

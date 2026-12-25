@@ -79,7 +79,10 @@ mod radial;
 
 pub use attributes::*;
 pub use euler::JoinVertKillEdgeFlags;
-pub use geom::{convex_hull, ConvexHullProvider, HullFace, HullTopology, Quickhull};
+pub use geom::{
+    constrained_delaunay, convex_hull, CdtError, ConvexHullProvider, HullFace, HullTopology,
+    Quickhull,
+};
 pub use iter::*;
 pub use math::{SparseCholesky, SparseSolveError};
 pub use mid::{EdgeCollapseFlags, EdgeCollapseOptions, FacesJoinDelete, FacesJoinOutcome};

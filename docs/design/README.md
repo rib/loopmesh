@@ -26,3 +26,7 @@ Where an area implements BMesh behaviour, its spec cites the `bmesh-guides` sect
 | Area | Spec | Status |
 |---|---|---|
 | Custom attributes | [ATTRIBUTES.md](ATTRIBUTES.md) | [ATTRIBUTES_STATUS.md](ATTRIBUTES_STATUS.md) |
+
+Operators and geometric functions that BMesh does not have are specified in
+[operators/](operators/README.md), one document each. They are the exception to the pair above: they
+have a spec and no `_STATUS.md`, and a requirement that no test holds says so in the spec.
