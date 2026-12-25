@@ -36,4 +36,5 @@ never the lines between the markers.
 - LOOPMESH_DESIGN.md still calls the sparse attribute families planned and omits the deform preset M2 landed; it also lists extrude_region under the mid-level tier though it lives in ops/. — `[Backlog]` `parity#design-doc-sparse-families`
 - loopmesh's edge_collapse blends the survivor 50/50; BMesh blends nothing (BMESH.md §10.4.5). The guides understate the vertex-pair blend's end copies and callers. — `[Backlog]` `parity#edge-collapse-vertex-blend-guides`
 - BMESH.md §10.1.1 has the polygon resample drop the normal's largest axis; BMesh rotates into the face plane. Fix the guide, check loopmesh on tilted faces. — `[Backlog]` `parity#mean-value-projection-frame`
+- *(Low)* By reading, the shared layer blend divides floats by the weights' sum and skips a sum of 0; BMesh does neither. Shows only on cuts placed millions of edge lengths away. — `[Backlog]` `parity#corner-blend-divides-by-weight-sum`
 <!-- /backlog -->
