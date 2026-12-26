@@ -3,13 +3,11 @@ use glam::Vec3;
 use crate::loopmesh::*;
 
 impl LoopMesh {
-    /// High-level wrapper around [`Self::euler_split_face_make_edge`].
-    /// Finds the loops in `face` that sit at vertices `v1` and `v2`, then
-    /// invokes SFME. Returns `(new_face, new_edge)`, or `None` if the SFME
-    /// preconditions (RADIAL_EDGE_STRUCTURE.md §8.3) fail: `v1 == v2`, either
-    /// vertex is absent from the face, or the two are **adjacent** corners of
-    /// the face (a perimeter edge already joins them, so there is no diagonal
-    /// to draw). On refusal the mesh is left untouched.
+    /// Splits `face` by a new edge from `v1` to `v2`, each taken at its first corner,
+    /// counted from the face's first corner. To choose the corner on a face that visits a
+    /// vertex more than once, use [`Self::face_split_at_corners`]. Returns
+    /// `(new_face, new_edge)`, or `None` with the mesh untouched if either vertex is
+    /// absent from the face or the split is refused between those two corners.
     ///
     /// The new face takes `face`'s layers, stored normal and every flag except
     /// selection. `face` keeps all of its own, selection included.
@@ -22,13 +20,8 @@ impl LoopMesh {
         self.face_split_reusing(face, v1, v2, false)
     }
 
-    /// [`Self::face_split`] with the SFME edge-reuse variant
-    /// (RADIAL_EDGE_STRUCTURE.md §8.3.1). When `reuse_existing_edge` is set and
-    /// `v1`–`v2` are already joined by an interior/wire edge, that edge is
-    /// adopted as the splitting diagonal, with its own attributes and flags,
-    /// instead of a duplicate being created.
-    /// The reuse path can leave a duplicate sub-face; the caller is responsible
-    /// for detecting and removing it.
+    /// [`Self::face_split`] with the choice of edge
+    /// [`Self::face_split_at_corners`] describes.
     pub fn face_split_reusing(
         &mut self,
         face: FaceKey,
@@ -36,44 +29,45 @@ impl LoopMesh {
         v2: VertexKey,
         reuse_existing_edge: bool,
     ) -> Option<(FaceKey, EdgeKey)> {
-        if v1 == v2 {
-            return None;
-        }
-        let mut l_v1 = None;
-        let mut l_v2 = None;
-        let mut it = self.face_loops(face);
-        while let Some(l) = it.next(self) {
-            let here = self.loops.get(l).vertex;
-            if here == v1 && l_v1.is_none() {
-                l_v1 = Some(l);
-            } else if here == v2 && l_v2.is_none() {
-                l_v2 = Some(l);
-            }
-            if l_v1.is_some() && l_v2.is_some() {
-                break;
-            }
-        }
-        let l_v1 = l_v1?;
-        let l_v2 = l_v2?;
+        let corner1 = self.face_first_corner_at(face, v1)?;
+        let corner2 = self.face_first_corner_at(face, v2)?;
+        self.face_split_at_corners(face, corner1, corner2, reuse_existing_edge)
+    }
 
-        // §8.3's non-adjacency precondition, measured on the *loop cycle*: with
-        // one corner per vertex, v1 and v2 are cycle-adjacent exactly when one's
-        // successor corner is the other. A perimeter edge then already joins
-        // them and the "split" would carve off a two-sided sliver instead of
-        // partitioning the face. The wrap-around pair needs no special case —
-        // the loop cycle is a cycle. Note this is deliberately *not* an edge-
-        // existence test: under §8.3.1 an interior/wire edge may already join
-        // two non-adjacent corners, and that split must still run (reusing it).
-        // Every mutation happens after this point, so refusing leaves the mesh
-        // untouched.
-        if self.loop_vertex(self.loop_next(l_v1)) == v2
-            || self.loop_vertex(self.loop_next(l_v2)) == v1
+    /// Splits `face` by an edge from `corner1`'s vertex to `corner2`'s
+    /// (RADIAL_EDGE_STRUCTURE.md §8.3). `face` keeps the corners from `corner1` up to
+    /// `corner2`, and the new face those from `corner2` round to `corner1`. Returns
+    /// `(new_face, new_edge)`.
+    ///
+    /// Returns `None` with the mesh untouched if the two corners are neighbours in the
+    /// face's loop cycle, sit at one vertex, or are not both on `face`. Other corners at
+    /// the same vertices do not matter: on a face that visits a vertex more than once,
+    /// the new edge can run beside a perimeter edge between the same two vertices.
+    ///
+    /// When `reuse_existing_edge` is set and an edge already joins the two vertices,
+    /// that edge is adopted as the splitting edge, with its own attributes and flags,
+    /// instead of a duplicate being created (§8.3.1). The reuse path can leave a
+    /// duplicate sub-face; the caller is responsible for detecting and removing it.
+    pub fn face_split_at_corners(
+        &mut self,
+        face: FaceKey,
+        corner1: LoopKey,
+        corner2: LoopKey,
+        reuse_existing_edge: bool,
+    ) -> Option<(FaceKey, EdgeKey)> {
+        // An edge may already join the two vertices elsewhere; the split still runs, and
+        // §8.3.1 may adopt that edge.
+        if self.loop_face(corner1) != face
+            || self.loop_face(corner2) != face
+            || self.loop_vertex(corner1) == self.loop_vertex(corner2)
+            || self.loop_next(corner1) == corner2
+            || self.loop_next(corner2) == corner1
         {
             return None;
         }
 
-        let (new_face, new_edge, l_f2) =
-            self.euler_split_face_make_edge_reusing(face, l_v1, l_v2, reuse_existing_edge);
+        let (new_face, new_edge, new_side_corner) =
+            self.euler_split_face_make_edge_reusing(face, corner1, corner2, reuse_existing_edge);
 
         // new_face copies the source face's CD, its flags except selection, and
         // its stored normal, unrecomputed (`RADIAL_EDGE_STRUCTURE.md` §8.3).
@@ -88,23 +82,18 @@ impl LoopMesh {
         new_face_data.eflags = source_flags & !ElementFlags::SELECTED;
         new_face_data.normal = source_normal;
 
-        // Loop interp. SFME creates two new loops sitting on the
-        // diagonal: l_f1 at v2 in the surviving half of `face`, l_f2 at v1
-        // in `new_face`. Each takes its CD from the existing same-vertex
-        // loop (the corner mate on the opposite half).
-        // - l_f2 sits at v1 — copy from the original l_v1.
-        // - l_f1 is the other loop on new_edge's radial — copy from l_v2.
+        // Loop interp. The split creates one new corner on each half:
+        // kept_side_corner on `face` at corner2's vertex, just before corner1, and
+        // new_side_corner on `new_face` at corner1's. Each takes its CD from the
+        // corner the split was given at that vertex, now on the opposite half.
+        // new_edge's radial does not identify them: an adopted edge can carry other
+        // corners, `face`'s own included.
         if !self.loop_attribs.is_empty() {
+            let kept_side_corner = self.loop_prev(corner1);
             self.loop_attribs
-                .copy_into(l_f2.as_usize(), l_v1.as_usize());
-            // Walk new_edge's two-loop radial to find l_f1.
-            let mut it = self.radial_loops(new_edge);
-            while let Some(l) = it.next(self) {
-                if l != l_f2 {
-                    self.loop_attribs.copy_into(l.as_usize(), l_v2.as_usize());
-                    break;
-                }
-            }
+                .copy_into(new_side_corner.as_usize(), corner1.as_usize());
+            self.loop_attribs
+                .copy_into(kept_side_corner.as_usize(), corner2.as_usize());
         }
 
         Some((new_face, new_edge))
@@ -117,8 +106,7 @@ impl LoopMesh {
     /// ordered from `v1` toward `v2`.
     ///
     /// Empty `cut_positions` is valid (degenerate to plain `face_split`).
-    /// Returns `None` whenever [`Self::face_split`] refuses (`v1 == v2`, a
-    /// vertex absent from the face, or adjacent corners).
+    /// Returns `None` whenever [`Self::face_split`] does.
     pub fn face_split_n(
         &mut self,
         face: FaceKey,
@@ -139,7 +127,7 @@ impl LoopMesh {
 mod tests {
     use glam::Vec3;
 
-    use crate::loopmesh::test_support::create_face_from_verts;
+    use crate::loopmesh::test_support::{create_face_from_verts, create_face_with_own_edges};
     use crate::loopmesh::*;
 
     /// face_split wrapper produces the same result as SFME but accepts vertex keys.
@@ -280,7 +268,7 @@ mod tests {
     /// §8.3's precondition is about the face's *loop cycle*, not about edge
     /// incidence: two opposite corners already joined by an interior/wire edge
     /// are still non-adjacent on the cycle, so the split must run — that is
-    /// exactly §8.3.1's reuse case. Rewriting the walk as a `query_edge_exists`
+    /// §8.3.1's reuse case. Rewriting the walk as a `query_edge_exists`
     /// test would kill this path.
     #[test]
     fn test_face_split_splits_nonadjacent_corners_already_joined_by_an_edge() {
@@ -320,6 +308,211 @@ mod tests {
         assert_eq!(mesh.face_len(new_face), 3);
         assert_eq!(mesh.edge_count(), before.1 + 1);
         mesh.validate_topology();
+    }
+
+    /// A face around the vertices `ring` indexes, with an edge of its own on each side.
+    fn revisiting_face(ring: &[usize]) -> (LoopMesh, FaceKey, [VertexKey; 4]) {
+        let mut mesh = LoopMesh::new();
+        let verts = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y]
+            .map(|position| mesh.create_vertex(position));
+        let ring: Vec<VertexKey> = ring.iter().map(|&index| verts[index]).collect();
+        let face = create_face_with_own_edges(&mut mesh, &ring, 0);
+        (mesh, face, verts)
+    }
+
+    /// §8.3: `m` is a neighbour of the second `a` of `(a, b, m, a, c)` and not of the
+    /// first, which is the one a vertex names. The new edge is parallel to the side
+    /// between `m` and the second `a`.
+    #[test]
+    fn test_face_split_beside_a_parallel_perimeter_edge() {
+        for m_first in [true, false] {
+            let (mut mesh, face, [a, b, m, c]) = revisiting_face(&[0, 1, 2, 0, 3]);
+            let before = counts(&mesh);
+            let side = mesh.face_edge_keys(face)[2];
+
+            let (from, to) = if m_first { (m, a) } else { (a, m) };
+            let (new_face, new_edge) = mesh.face_split(face, from, to).unwrap();
+
+            mesh.validate_topology();
+            assert_eq!(counts(&mesh), (before.0, before.1 + 1, before.2 + 1));
+            assert_ne!(new_edge, side);
+            assert_eq!(mesh.edge_vertices(new_edge), [from, to]);
+            assert!([[a, m], [m, a]].contains(&mesh.edge_vertices(side)));
+            // The first corner stays first, on the piece that holds it.
+            let (with_first, other) = if m_first {
+                (new_face, face)
+            } else {
+                (face, new_face)
+            };
+            assert_eq!(mesh.face_vert_keys(with_first), [a, b, m]);
+            let mut rest = mesh.face_vert_keys(other);
+            rest.sort_unstable_by_key(|vert| vert.as_usize());
+            assert_eq!(rest, [a, a, m, c]);
+        }
+    }
+
+    /// The first `a` of `(b, m, a, c, a)` is a neighbour of `m`. The second is not, but
+    /// a vertex does not name it.
+    #[test]
+    fn test_face_split_is_refused_at_the_first_corner_of_a_repeated_vertex() {
+        let (mut mesh, face, [a, _, m, _]) = revisiting_face(&[1, 2, 0, 3, 0]);
+        let before = counts(&mesh);
+        let ring = mesh.face_vert_keys(face);
+
+        assert!(mesh.face_split(face, m, a).is_none());
+        assert!(mesh.face_split(face, a, m).is_none());
+
+        assert_eq!(counts(&mesh), before);
+        assert_eq!(mesh.face_vert_keys(face), ring);
+        mesh.validate_topology();
+    }
+
+    /// Every pair of corners of `(a, b, m, a, c)`: a split is refused for neighbours and
+    /// for the two corners at `a`, and laid between any other two.
+    #[test]
+    fn test_face_split_at_corners_refuses_by_corner() {
+        for from in 0..5usize {
+            for to in 0..5usize {
+                let (mut mesh, face, _) = revisiting_face(&[0, 1, 2, 0, 3]);
+                let before = counts(&mesh);
+                let corners = mesh.face_loop_keys(face);
+                let ring = mesh.face_vert_keys(face);
+
+                let split = mesh.face_split_at_corners(face, corners[from], corners[to], false);
+
+                mesh.validate_topology();
+                let neighbours = [1, 4].contains(&from.abs_diff(to));
+                let Some((new_face, new_edge)) = split else {
+                    assert!(neighbours || ring[from] == ring[to], "{from} to {to}");
+                    assert_eq!(counts(&mesh), before);
+                    assert_eq!(mesh.face_loop_keys(face), corners);
+                    continue;
+                };
+                assert!(!neighbours && ring[from] != ring[to], "{from} to {to}");
+                assert_eq!(mesh.edge_vertices(new_edge), [ring[from], ring[to]]);
+                assert_eq!(mesh.loop_face(corners[from]), face);
+                assert_eq!(mesh.loop_face(corners[to]), new_face);
+                let kept = (to + 5 - from) % 5 + 1;
+                assert_eq!(mesh.face_len(face), kept, "{from} to {to}");
+                assert_eq!(mesh.face_len(new_face), 7 - kept, "{from} to {to}");
+            }
+        }
+    }
+
+    /// Gives every corner its own value in a corner layer, splits `face` between its
+    /// corners at positions `from` and `to`, and checks §8.3's corner data: each new
+    /// corner copies the corner the split was given at the same vertex, and every corner
+    /// that was there keeps its value. Returns the splitting edge.
+    fn split_with_corner_ids(
+        mesh: &mut LoopMesh,
+        face: FaceKey,
+        [from, to]: [usize; 2],
+        reuse_existing_edge: bool,
+    ) -> EdgeKey {
+        let layer = mesh
+            .register_loop_attribute(ElementAttributeDesc::numeric("corner_id", AttrType::I32))
+            .unwrap();
+        let id = |corner: LoopKey| corner.as_usize() as i32 + 1;
+        let old_corners: Vec<LoopKey> = mesh
+            .face_keys()
+            .into_iter()
+            .flat_map(|face| mesh.face_loop_keys(face))
+            .collect();
+        for &corner in &old_corners {
+            mesh.loop_attribs_mut()
+                .set_i32(layer, corner.as_usize(), id(corner));
+        }
+        let corners = mesh.face_loop_keys(face);
+        let (corner1, corner2) = (corners[from], corners[to]);
+
+        let (new_face, new_edge) = mesh
+            .face_split_at_corners(face, corner1, corner2, reuse_existing_edge)
+            .unwrap();
+
+        mesh.validate_topology();
+        let what = format!("{from} to {to}");
+        let value = |corner: LoopKey| mesh.loop_attribs().get_i32(layer, corner.as_usize());
+        for &corner in &old_corners {
+            assert_eq!(
+                value(corner),
+                Some(id(corner)),
+                "{what}: old corner {corner:?}"
+            );
+        }
+        for (piece, source) in [(face, corner2), (new_face, corner1)] {
+            let new_corners: Vec<LoopKey> = mesh
+                .face_loop_keys(piece)
+                .into_iter()
+                .filter(|corner| !old_corners.contains(corner))
+                .collect();
+            let &[new_corner] = &new_corners[..] else {
+                panic!("{what}: one new corner a piece, got {new_corners:?}");
+            };
+            assert_eq!(mesh.loop_edge(new_corner), new_edge, "{what}");
+            assert_eq!(mesh.loop_vertex(new_corner), mesh.loop_vertex(source));
+            assert_eq!(value(new_corner), Some(id(source)), "{what}: {piece:?}");
+        }
+        new_edge
+    }
+
+    #[test]
+    fn test_face_split_copies_corner_layers_beside_another_face_on_the_adopted_edge() {
+        for ends in [[0, 2], [2, 0]] {
+            let mut mesh = LoopMesh::new();
+            let face = quad(&mut mesh);
+            let fv = mesh.face_vert_keys(face);
+            let apex = mesh.create_vertex(Vec3::Z);
+            mesh.face_create_verts(&[fv[0], fv[2], apex], FaceCreateFlags::NONE);
+            let shared = mesh.query_edge_exists(fv[0], fv[2]).unwrap();
+
+            let adopted = split_with_corner_ids(&mut mesh, face, ends, true);
+
+            assert_eq!(adopted, shared);
+            assert_eq!(mesh.edge_loop_keys(shared).len(), 3);
+        }
+    }
+
+    /// `(a, b, m, a, c)` split from `m` to the first `a` along its own side from `m` to
+    /// the second.
+    #[test]
+    fn test_face_split_copies_corner_layers_when_it_adopts_a_side_of_the_face() {
+        for ends in [[2, 0], [0, 2]] {
+            let (mut mesh, face, _) = revisiting_face(&[0, 1, 2, 0, 3]);
+            let side = mesh.face_edge_keys(face)[2];
+
+            let adopted = split_with_corner_ids(&mut mesh, face, ends, true);
+
+            assert_eq!(adopted, side);
+            assert_eq!(mesh.edge_loop_keys(side).len(), 3);
+        }
+    }
+
+    /// `(a, b, m, a, c)`: the first `a` can be joined to `m`, and the second to `b`.
+    #[test]
+    fn test_face_split_copies_corner_layers_from_the_chosen_visit() {
+        for ends in [[0, 2], [2, 0], [3, 1], [1, 3]] {
+            let (mut mesh, face, _) = revisiting_face(&[0, 1, 2, 0, 3]);
+            split_with_corner_ids(&mut mesh, face, ends, false);
+        }
+    }
+
+    #[test]
+    fn test_face_split_at_corners_refuses_a_corner_of_another_face() {
+        let mut mesh = LoopMesh::new();
+        let face = quad(&mut mesh);
+        let corners = mesh.face_loop_keys(face);
+        let (new_face, _) = mesh
+            .face_split_at_corners(face, corners[0], corners[2], false)
+            .unwrap();
+        let before = counts(&mesh);
+
+        for [from, to] in [[1, 3], [3, 1]] {
+            for named in [face, new_face] {
+                let split = mesh.face_split_at_corners(named, corners[from], corners[to], false);
+                assert!(split.is_none());
+            }
+        }
+        assert_eq!(counts(&mesh), before);
     }
 
     /// `face_split_n` is built on `face_split`, so it inherits the §8.3 refusal

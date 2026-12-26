@@ -23,12 +23,11 @@ impl LoopMesh {
 
     /// SFME with the edge-reuse variant (RADIAL_EDGE_STRUCTURE.md §8.3.1).
     /// When `reuse_existing_edge` is set and `l_v1.vertex`–`l_v2.vertex` are
-    /// already joined by an interior/wire edge off this face's loop cycle, that
-    /// edge is adopted as the splitting edge instead of a fresh one being
-    /// allocated (`0 E` instead of `+1 E`); otherwise the behaviour is
-    /// identical to the default fresh-edge path. The reuse path can leave a
-    /// duplicate sub-face — detection and removal are the caller's
-    /// responsibility (§8.3.1).
+    /// already joined by an edge, that edge is adopted as the splitting edge
+    /// instead of a fresh one being allocated (`0 E` instead of `+1 E`);
+    /// otherwise the behaviour is identical to the default fresh-edge path. The
+    /// reuse path can leave a duplicate sub-face — detection and removal are the
+    /// caller's responsibility (§8.3.1).
     pub fn euler_split_face_make_edge_reusing(
         &mut self,
         face: FaceKey,

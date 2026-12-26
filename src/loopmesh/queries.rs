@@ -683,6 +683,18 @@ impl LoopMesh {
         None
     }
 
+    /// The corner of `face` at `vertex`, if any: the first one, counted from the face's
+    /// first corner, when the face visits `vertex` more than once.
+    pub(crate) fn face_first_corner_at(&self, face: FaceKey, vertex: VertexKey) -> Option<LoopKey> {
+        let mut corners = self.face_loops(face);
+        while let Some(corner) = corners.next(self) {
+            if self.loops.get(corner).vertex == vertex {
+                return Some(corner);
+            }
+        }
+        None
+    }
+
     /// A face incident to both `v0` and `v1`, if any. Every face on every edge
     /// of `v0`'s disk is a candidate — including the far-side faces of a
     /// radial-≥2 edge, which a walk that only looked at one loop per edge would

@@ -237,18 +237,19 @@ impl MeshIter for RadialLoops {
 
 /// Cycle iterator over a vertex's **face-corner fan**
 /// ([`RADIAL_EDGE_STRUCTURE.md`](../../../bmesh-guides/RADIAL_EDGE_STRUCTURE.md)
-/// §6.5): the loop of every incident face whose vertex is the hub, each face
-/// yielded exactly once, in the order that section pins.
+/// §6.5): every loop whose vertex is the hub, each yielded exactly once, in the
+/// order that section pins. A face that visits the hub more than once has one
+/// such loop per visit.
 ///
 /// The order is **observable**, so this is not interchangeable with a
 /// disk-major / radial-minor walk filtered on the corner vertex. Two things
 /// separate them, and a consumer that keeps a running best-so-far under a strict
 /// comparison (subdivide's fewest-corners carrier search) can see both:
 ///
-/// - the fan groups faces by their **corner edge** at the hub — the edge the
-///   face traverses *away* from the hub, the one carrying the face's only loop
-///   whose vertex is the hub. A face has exactly one, so it is reached once, not
-///   once per incident edge; no de-duplication is needed or performed.
+/// - the fan groups corners by their **corner edge** — the edge the face
+///   traverses *away* from the hub there, the one carrying the loop whose vertex
+///   is the hub. A corner has exactly one, so it is reached once, not once per
+///   incident edge; no de-duplication is needed or performed.
 /// - the group sequence starts at the **first face's** corner edge, not at the
 ///   disk-seed edge: the seed's radial entry may sit at the far endpoint, and
 ///   corner-adjusting it onto the hub can land on the face's *other* edge. The
@@ -845,8 +846,8 @@ impl LoopMesh {
         RadialLoops::new(self, e)
     }
 
-    /// Lending iterator over `v`'s face-corner fan (§6.5): one loop per incident
-    /// face, in corner-edge-major / radial-minor order. Order-sensitive; see
+    /// Lending iterator over `v`'s face-corner fan (§6.5): each face corner at `v`
+    /// once, in corner-edge-major / radial-minor order. Order-sensitive; see
     /// [`VertFanLoops`].
     pub fn vert_fan_loops(&self, v: VertexKey) -> VertFanLoops {
         VertFanLoops::new(self, v)
@@ -959,8 +960,9 @@ mod tests {
         );
     }
 
-    /// The fan yields each incident face exactly once — once *per face*, not
-    /// once per (face, incident-edge) pair (§6.5, "Composing the fan").
+    /// The fan yields each corner at the hub exactly once, not once per (face,
+    /// incident-edge) pair (§6.5, "Composing the fan"). Every face here has one
+    /// corner at the hub.
     #[test]
     fn vert_fan_yields_each_incident_face_once() {
         let n = 4usize;

@@ -1167,7 +1167,7 @@ impl LoopMesh {
     /// comparison is **strict**, so a corner-count tie goes to whichever tied face
     /// the fan yields first. Both halves of that are load-bearing, and the fan
     /// order is not a free choice: it is corner-edge-major / radial-minor, it
-    /// yields each incident face exactly once, and its group sequence starts at
+    /// yields each corner at the vertex exactly once, and its group sequence starts at
     /// the *first face's* corner edge rather than at the disk-seed edge. A
     /// disk-major walk over every radial loop is a different order — it can
     /// surface a face at the edge it *arrives* on, a position the fan never yields
@@ -1180,51 +1180,52 @@ impl LoopMesh {
     /// split (§7.0.2 decides that, afterwards, and a failure there is terminal for
     /// the connect).
     ///
+    /// Returned with the face are the corners at `a` and `b` that the connect joins,
+    /// which matters on a face that visits one of them twice (§7.0.2): at `a` the one
+    /// the fan met the face by, and at `b` the first in the face's loop order.
+    ///
     /// `None` when no face carries both — such a connect is a silent no-op.
-    fn smallest_face_with_both(&self, a: VertexKey, b: VertexKey) -> Option<FaceKey> {
-        let mut best: Option<(FaceKey, usize)> = None;
+    fn smallest_face_with_both(
+        &self,
+        a: VertexKey,
+        b: VertexKey,
+    ) -> Option<(FaceKey, LoopKey, LoopKey)> {
+        let mut best = None;
+        let mut best_corners = usize::MAX;
         let mut fan = self.vert_fan_loops(a);
-        while let Some(corner) = fan.next(self) {
-            let candidate = self.loops.get(corner).face;
+        while let Some(corner_a) = fan.next(self) {
+            let candidate = self.loops.get(corner_a).face;
             let corners = self.face_len(candidate);
             // The O(1) size test comes first so a candidate that cannot beat the
             // incumbent never pays for the membership walk — and so a tie leaves
             // the incumbent standing (first minimum wins).
-            if best.is_some_and(|(_, best_corners)| corners >= best_corners) {
+            if corners >= best_corners {
                 continue;
             }
-            if self.face_has_vert(candidate, b) {
-                best = Some((candidate, corners));
+            if let Some(corner_b) = self.face_first_corner_at(candidate, b) {
+                best = Some((candidate, corner_a, corner_b));
+                best_corners = corners;
             }
         }
-        best.map(|(face, _)| face)
-    }
-
-    fn face_has_vert(&self, face: FaceKey, v: VertexKey) -> bool {
-        let mut it = self.face_loops(face);
-        while let Some(l) = it.next(self) {
-            if self.loops.get(l).vertex == v {
-                return true;
-            }
-        }
-        false
+        best
     }
 
     /// §7.0 — lay one template connect. Every pair in the §5 / §6 / §9.5 pattern
-    /// lists is laid through here: it is resolved to a carrier by
-    /// [`Self::smallest_face_with_both`] (§7.0.1) and split there.
+    /// lists is laid through here: [`Self::smallest_face_with_both`] (§7.0.1) resolves it
+    /// to a carrier and two of its corners, and the carrier is split between them.
     ///
     /// There are exactly **two** ways the connect evaporates, and both are silent
     /// no-ops — no edge, no fragment, no slot entry, no error (§7.0.2):
     ///
     /// - **No carrier.** No face at all holds both endpoints.
-    /// - **Unsplittable carrier.** The fewest-corners carrier holds the endpoints
-    ///   as adjacent corners, so the split would carve off a degenerate 2-gon —
-    ///   the SFME primitive itself refuses (RADIAL_EDGE_STRUCTURE.md §8.3) and its
-    ///   `None` is this no-op. There is **no retry** on the next-smallest carrier — selection is
-    ///   adjacency-blind by design (§7.0.1), and a connect dies here even when a
-    ///   larger carrier holds the pair on a perfectly good diagonal. Re-targeting
-    ///   would lay an edge the operator does not lay.
+    /// - **Unsplittable carrier.** The two corners are neighbours on the fewest-corners
+    ///   carrier, so the split would carve off a degenerate 2-gon — the split
+    ///   itself refuses (RADIAL_EDGE_STRUCTURE.md §8.3) and its `None` is this
+    ///   no-op. Another corner of either endpoint is not tried, and a pair that names
+    ///   one vertex twice is refused too. There is **no retry** on the next-smallest
+    ///   carrier — selection is adjacency-blind by design (§7.0.1), and a connect dies
+    ///   here even when a larger carrier holds the pair on a perfectly good diagonal.
+    ///   Re-targeting would lay an edge the operator does not lay.
     ///
     /// The §7.1 two-edge fallback deliberately does **not** use this primitive —
     /// it splits the parent face handle directly, and it substitutes its own,
@@ -1234,8 +1235,8 @@ impl LoopMesh {
     /// carry is resolved by the fewest-corners heuristic, which guesses where the
     /// fallback declines.
     fn template_connect(&mut self, a: VertexKey, b: VertexKey) -> Option<(FaceKey, EdgeKey)> {
-        let target = self.smallest_face_with_both(a, b)?;
-        self.face_split(target, a, b)
+        let (carrier, corner_a, corner_b) = self.smallest_face_with_both(a, b)?;
+        self.face_split_at_corners(carrier, corner_a, corner_b, false)
     }
 
     /// §7.1 / §9.5.3.3 — **the** generic two-edge strip: the operator's one and
@@ -1277,11 +1278,11 @@ impl LoopMesh {
         longest_rim: &mut usize,
         geom: &mut GeomRecorder,
     ) {
-        let mut rim: SmallVec<[(VertexKey, bool); 12]> = SmallVec::new();
+        let mut rim: SmallVec<[(LoopKey, bool); 12]> = SmallVec::new();
         let mut it = self.face_loops(face);
-        while let Some(l) = it.next(self) {
-            let vert = self.loops.get(l).vertex;
-            rim.push((vert, self.vert_op_flag_test(layer, vert, CUT_VERT)));
+        while let Some(corner) = it.next(self) {
+            let vert = self.loops.get(corner).vertex;
+            rim.push((corner, self.vert_op_flag_test(layer, vert, CUT_VERT)));
         }
         let len = rim.len();
         let after_longer_rim = *longest_rim > len;
@@ -1299,8 +1300,9 @@ impl LoopMesh {
         };
 
         for pair in first_pair..=cuts {
-            let (vert_a, _) = rim[(run_a + pair - 1) % len];
-            let (vert_b, _) = rim[run_b + cuts - pair];
+            let (corner_a, _) = rim[(run_a + pair - 1) % len];
+            let (corner_b, _) = rim[run_b + cuts - pair];
+            let [vert_a, vert_b] = [corner_a, corner_b].map(|corner| self.loop_vertex(corner));
 
             // §7.1.1 — the query is asked here, of the mesh as it stands: every
             // earlier-applied face of pass three has re-split by now, and its
@@ -1310,10 +1312,12 @@ impl LoopMesh {
                 continue;
             }
 
-            // Refused when the two were neighbours on the rim as found, or are one vert.
-            // Only an altered rim has such neighbours. A pair that an earlier one made
-            // neighbours was dropped above, since the piece cut off holds both.
-            let Some((_fragment, connect)) = self.face_split(face, vert_a, vert_b) else {
+            // Refused when the two corners were neighbours on the rim as found, or are at
+            // one vert. Only an altered rim has such neighbours. A pair with a corner that
+            // an earlier one took off the parent, or made neighbours, was dropped above,
+            // since the piece cut off holds both.
+            let split = self.face_split_at_corners(face, corner_a, corner_b, false);
+            let Some((_fragment, connect)) = split else {
                 debug_assert!(
                     vert_a == vert_b
                         || run_a == run_b
@@ -1339,7 +1343,7 @@ impl LoopMesh {
     ///
     /// No run starts when every corner is a cut vert, or none is. The first is then given
     /// as one past the end of the rim.
-    fn strip_run_starts(rim: &[(VertexKey, bool)], cuts: usize) -> (usize, usize) {
+    fn strip_run_starts(rim: &[(LoopKey, bool)], cuts: usize) -> (usize, usize) {
         let len = rim.len();
         let is_cut = |position: usize| rim[position % len].1;
         let starts_run = |position: usize| is_cut(position) && !is_cut(position + len - 1);
@@ -1379,7 +1383,7 @@ impl LoopMesh {
         let mut fan = self.vert_fan_loops(a);
         while let Some(corner) = fan.next(self) {
             let candidate = self.loops.get(corner).face;
-            if candidate != face && self.face_has_vert(candidate, b) {
+            if candidate != face && self.face_first_corner_at(candidate, b).is_some() {
                 return true;
             }
         }
@@ -2112,7 +2116,9 @@ mod tests {
     use glam::{DVec3, Vec3};
 
     use super::*;
-    use crate::loopmesh::test_support::{create_face_from_verts, OpposedTriangles};
+    use crate::loopmesh::test_support::{
+        create_face_from_verts, create_face_with_own_edges, OpposedTriangles,
+    };
 
     /// A flat 2×2 quad in `z = 0`, its normals refreshed as a caller leaves
     /// them: `smooth` and `fractal` read the stored vertex normals.
@@ -5200,10 +5206,14 @@ mod tests {
         // a silent no-op rather than an error.
         let (mut mesh, [a, _b, c, d, e, _f], _e_ab, _e_bc) = quad_pentagon_shared_two_edges();
 
-        let target = mesh
+        let (target, corner_a, corner_c) = mesh
             .smallest_face_with_both(a, c)
             .expect("both faces carry the pair");
         assert_eq!(mesh.face_len(target), 4, "the quad wins on corner count");
+        for (corner, vert) in [(corner_a, a), (corner_c, c)] {
+            assert_eq!(mesh.loop_face(corner), target);
+            assert_eq!(mesh.loop_vertex(corner), vert);
+        }
 
         assert!(
             mesh.smallest_face_with_both(d, e).is_none(),
@@ -7956,6 +7966,134 @@ mod tests {
         let geom = ran(mesh.subdivide_edges(&sides, corner_params(QuadCornerType::InnerVert, 2)));
         mesh.validate_topology();
         (mesh, geom, triangle)
+    }
+
+    /// §7.1 step 5: a strip pair splits between the corners at its two positions. The rim
+    /// is `w, v0, p_1, p_2, q_1, q_2, w, x` with the run starts at 2 and 5, so pair 1 ends
+    /// on the second `w`.
+    #[test]
+    fn strip_splits_at_the_corners_of_its_positions() {
+        let mut mesh = LoopMesh::new();
+        let verts: Vec<VertexKey> = (0..7u8)
+            .map(|index| mesh.create_vertex(Vec3::new(f32::from(index), 0.0, 0.0)))
+            .collect();
+        let ring = [0, 1, 2, 3, 4, 5, 0, 6].map(|index| verts[index]);
+        let face = create_face_with_own_edges(&mut mesh, &ring, 0);
+        let second_visit = mesh.face_loop_keys(face)[6];
+        let layer = mesh.push_vert_op_flag_layer();
+        for &cut in &verts[2..6] {
+            mesh.vert_op_flag_set(layer, cut, CUT_VERT);
+        }
+        let mut geom = GeomRecorder::new(
+            mesh.push_edge_op_flag_layer(),
+            mesh.push_face_op_flag_layer(),
+        );
+
+        mesh.two_edge_strip(face, 2, layer, &mut 0, &mut geom);
+
+        mesh.validate_topology();
+        let laid: Vec<[VertexKey; 2]> = geom
+            .geom
+            .inner_edges
+            .iter()
+            .map(|&edge| mesh.edge_vertices(edge))
+            .collect();
+        assert_eq!(laid, [[verts[2], verts[0]], [verts[3], verts[5]]]);
+        // `(w, x, w, v0, p_1)`: the split at the first `w` would leave `(w, v0, p_1)`.
+        assert_eq!(mesh.face_len(mesh.loop_face(second_visit)), 5);
+        let mut sizes: Vec<usize> = mesh
+            .face_keys()
+            .into_iter()
+            .map(|piece| mesh.face_len(piece))
+            .collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [3, 4, 5]);
+    }
+
+    // ---- §7.0.2: a carrier that visits an endpoint twice ----
+
+    /// The first table: `(a, b, a, c)`, cut at `m` between `b` and the second `a`. `m - a`
+    /// is laid beside the side from `m` to that `a`, unless it is the `a` the search from
+    /// the face's first corner finds.
+    #[test]
+    fn connect_ends_on_the_first_corner_of_its_second_vert() {
+        for (first, want) in [
+            (0, (4, 7, 3)),
+            (1, (4, 6, 2)),
+            (2, (4, 6, 2)),
+            (3, (4, 7, 3)),
+        ] {
+            let mut mesh = LoopMesh::new();
+            let [a, b, c] =
+                [Vec3::ZERO, Vec3::X, Vec3::Y].map(|position| mesh.create_vertex(position));
+            let mut ring = [a, b, a, c];
+            ring.rotate_left(first);
+            let face = create_face_with_own_edges(&mut mesh, &ring, 0);
+            let side = mesh.face_edge_keys(face)[(5 - first) % 4];
+
+            ran(mesh.subdivide_edges(&[side], SubdivideParams::default()));
+
+            mesh.validate_topology();
+            assert_eq!(counts(&mesh), want, "first corner {first}");
+        }
+    }
+
+    /// The second table, and its mirror: `PATH`'s last connect, `a - v2`, lands on a
+    /// pentagon that visits `a` twice. It starts at the `a` the fan meets first, which is
+    /// the one whose side was made first.
+    #[test]
+    fn connect_starts_at_the_corner_the_fan_meets_first() {
+        const A: usize = 0;
+        const V2: usize = 2;
+        const X: usize = 4;
+        const Y: usize = 5;
+        let ends_before_first = [A, X, A, Y, V2];
+        let starts_after_second = [A, X, A, V2, Y];
+        // The pentagon keeps the corners from the split's first to its second.
+        for (pentagon, first_side, carrier_len) in [
+            (ends_before_first, 2, 3),
+            (ends_before_first, 0, 5),
+            (starts_after_second, 2, 5),
+            (starts_after_second, 0, 4),
+        ] {
+            let mut mesh = LoopMesh::new();
+            let verts: Vec<VertexKey> = SKEW_QUAD
+                .into_iter()
+                .chain([Vec3::new(3.0, 2.0, 4.0), Vec3::new(4.0, 7.0, 2.0)])
+                .map(|position| mesh.create_vertex(position))
+                .collect();
+            let ring = pentagon.map(|index| verts[index]);
+            let carrier = create_face_with_own_edges(&mut mesh, &ring, first_side);
+            let first_met = mesh.face_loop_keys(carrier)[first_side];
+            let quad = create_face_with_own_edges(&mut mesh, &verts[..4], 0);
+            let sides = mesh.face_edge_keys(quad);
+
+            ran(mesh.subdivide_edges(&sides[..2], corner_params(QuadCornerType::Path, 1)));
+
+            mesh.validate_topology();
+            let what = format!("{pentagon:?} from side {first_side}");
+            let dropped = carrier_len == pentagon.len();
+            let want = if dropped { (8, 12, 3) } else { (8, 13, 4) };
+            assert_eq!(counts(&mesh), want, "{what}");
+            assert_eq!(mesh.loop_face(first_met), carrier, "{what}");
+            assert_eq!(mesh.face_len(carrier), carrier_len, "{what}");
+        }
+    }
+
+    /// On `(a, b, a, c)` cut on both sides of `b`, `PATH`'s last connect names `a` twice.
+    #[test]
+    fn connect_that_names_one_vert_twice_lays_nothing() {
+        let mut mesh = LoopMesh::new();
+        let [a, b, c] = [Vec3::ZERO, Vec3::X, Vec3::Y].map(|position| mesh.create_vertex(position));
+        let face = create_face_with_own_edges(&mut mesh, &[a, b, a, c], 0);
+        let sides = mesh.face_edge_keys(face);
+
+        ran(mesh.subdivide_edges(&sides[..2], corner_params(QuadCornerType::Path, 1)));
+
+        mesh.validate_topology();
+        assert_eq!(counts(&mesh), (5, 7, 2));
+        assert!(mesh.template_connect(a, a).is_none());
+        assert_eq!(counts(&mesh), (5, 7, 2));
     }
 
     /// §7.1: no run starts on a rim of cut verts alone. After a longer strip face pair 1

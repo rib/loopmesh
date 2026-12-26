@@ -22,6 +22,23 @@ pub(crate) fn create_face_from_verts(mesh: &mut LoopMesh, coords: &[Vec3]) -> Fa
     mesh.face_create(&verts, &edges, FaceCreateFlags::NONE)
 }
 
+/// A face around `verts` whose every side is a new edge, so it can visit a vertex
+/// more than once. The edges are made in ring order from side `first_side`, and a
+/// vertex's fan starts from the first of them at it.
+pub(crate) fn create_face_with_own_edges(
+    mesh: &mut LoopMesh,
+    verts: &[VertexKey],
+    first_side: usize,
+) -> FaceKey {
+    let len = verts.len();
+    let mut edges = vec![EdgeKey::NULL; len];
+    for side in (0..len).map(|offset| (first_side + offset) % len) {
+        let ends = [verts[side], verts[(side + 1) % len]];
+        edges[side] = mesh.create_edge(ends, EdgeCreateFlags::NONE);
+    }
+    mesh.face_create(verts, &edges, FaceCreateFlags::NONE)
+}
+
 /// Build a unit cube (8 verts, 12 edges, 6 quad faces). Used by tests that
 /// need a closed manifold solid.
 pub(crate) fn mesh_add_cube(mesh: &mut LoopMesh) {
