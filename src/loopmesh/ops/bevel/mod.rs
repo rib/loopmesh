@@ -7,7 +7,10 @@ use glam::{DVec3, Mat3, Vec2, Vec3};
 
 use super::duplicate::GeomKey;
 use super::mean_value::{mean_value_weights, PlaneProjection};
-use crate::loopmesh::math::{lerp_one_term, lerp_two_term};
+use crate::loopmesh::math::{
+    lerp_one_term, lerp_two_term, normalise_at_direction_floor, unit_chord_angle_between,
+    DIRECTION_FLOOR_SQ,
+};
 use crate::loopmesh::*;
 
 mod adj_fill;

@@ -21,38 +21,6 @@ pub(super) const COLLINEAR_MID_TOLERANCE: f32 = 1.0e-6;
 /// the weld plane keeps its own normal.
 pub(super) const COPLANAR_NORMAL_TOLERANCE: f32 = 1.0e-4;
 
-/// BEVEL.md §8.6.3.1's `angle_between`, the operator-wide measure: **normalise first**,
-/// then read the angle off a *chord* between the two unit vectors, branching on the sign
-/// of their dot with the `dot = 0` boundary taken down the **acute** arm.
-///
-/// The branch is not a tie-break detail — it is the whole of the degenerate answer, and
-/// the degenerate answer decides a branch in two separate places. §8.6.3.1: *"a zero
-/// input gives `dot(d̂, â) = 0`, which takes the **acute** arm. With one input zero the
-/// difference chord is the surviving unit vector's own length, `1`: `turn = 2·asin(1/2)
-/// = π/3 = 60°` — a fixed constant, independent of the other input."* Both inputs zero
-/// gives a zero chord and so `0°`, which is a *different* answer; §8.6.3.1 warns against
-/// generalising the `60°` past the exactly-one-zero case.
-///
-/// Two spellings a reader reaches for first are wrong at exactly that input, and
-/// §8.6.3.1 names both: `atan2(|a × b|, a · b)` on the raw inputs returns `0°`, and
-/// `acos(dot)` after normalising returns `90°`. The `atan2` one is the load-bearing
-/// misreading, because `0°` falls *inside* §8.2.2.1's `2°` band — see
-/// [`near_parallel_directions`], whose zero-axis case §8.2.2.1 ("The other degeneracy")
-/// turns on this `60°`.
-///
-/// Carry **one** of these. This is it; the custom-profile segment ranking of
-/// §8.6.3.1(4).1 spells the same convention over its own 2-D control-net tangents.
-pub(super) fn unit_chord_angle_between(first: Vec3, second: Vec3) -> f32 {
-    let first_unit = normalise_at_direction_floor(first);
-    let second_unit = normalise_at_direction_floor(second);
-    let chord_angle = |chord: Vec3| 2.0 * (0.5 * chord.length()).clamp(-1.0, 1.0).asin();
-    if first_unit.dot(second_unit) >= 0.0 {
-        chord_angle(first_unit - second_unit)
-    } else {
-        std::f32::consts::PI - chord_angle(first_unit + second_unit)
-    }
-}
-
 /// BEVEL.md §8.2.2.1's degeneracy predicate, on **normalised** directions: two
 /// directions are near-parallel iff the angle between them is within `EPS_ANG = 2°` of
 /// `0` or of `π` — the same angular ladder, at the same tolerance, §7.6.2 takes.

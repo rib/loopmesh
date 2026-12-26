@@ -77,6 +77,7 @@ impl LoopMesh {
         }
 
         let v_pos = self.vertices.get(v).position;
+        let v_normal = self.vertices.get(v).normal;
         let last_idx = fans.len() - 1;
         for (i, fan) in fans.iter().enumerate() {
             if i == last_idx {
@@ -87,7 +88,8 @@ impl LoopMesh {
                 self.edge_replace_vertex_raw(e, v, v_new);
             }
             // Vert split: each peeled vertex inherits a 1:1 copy of the
-            // source vertex's customdata.
+            // source vertex's customdata and its stored normal.
+            self.set_vertex_normal(v_new, v_normal);
             self.vertex_attribs
                 .copy_into(v_new.as_usize(), v.as_usize());
             result.push(v_new);
@@ -159,6 +161,22 @@ mod tests {
             vec![1, 0],
             "the new vertex anchors on its fan's LAST-discovered edge"
         );
+    }
+
+    /// §8.7: the new vertex takes the original's stored normal as it stands, stale or
+    /// not, and the original keeps its own.
+    #[test]
+    fn vert_separate_copies_the_stored_normal_unchanged() {
+        let mut mesh = LoopMesh::new();
+        let verts = build(&mut mesh, 5, &[[0, 1, 2], [2, 3, 4]]);
+        let stored_normal = Vec3::new(0.25, -3.0, 0.5);
+        mesh.set_vertex_normal(verts[2], stored_normal);
+
+        let fans = mesh.euler_vert_separate(verts[2]);
+        assert_eq!(fans.len(), 2);
+        for vertex in fans {
+            assert_eq!(mesh.vertex_normal(vertex), stored_normal);
+        }
     }
 
     /// §8.7's **LIFO frontier**, which the bowtie above cannot see: its fans are

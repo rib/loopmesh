@@ -2329,7 +2329,7 @@ fn shared_normalise_scales_by_one_reciprocal_under_a_strict_squared_floor() {
     let on_floor = Vec3::new(3.1618642e-18, 5.113861e-20, 0.0);
     assert_eq!(
         on_floor.length_squared(),
-        SLIDE_DIRECTION_FLOOR_SQ,
+        DIRECTION_FLOOR_SQ,
         "fixture sanity: this vector must sit exactly on the floor",
     );
     assert_eq!(normalise_at_direction_floor(on_floor), Vec3::ZERO);

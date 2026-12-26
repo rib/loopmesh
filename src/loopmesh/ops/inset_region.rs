@@ -3,7 +3,12 @@ use std::collections::HashMap;
 use glam::{Vec2, Vec3};
 
 use super::mean_value::{mean_value_weights, PlaneProjection};
+use crate::loopmesh::math::unit_chord_angle_between;
 use crate::loopmesh::*;
+
+/// Cosine below which an even-offset or shell factor `1/cos` is taken as 1
+/// (INSET.md §5.2, §8.2.3).
+const PERPENDICULAR_COSINE: f32 = 1.0e-8;
 
 /// One snapshotted face's customdata baseline (INSET.md §4.5). Captured before
 /// the offset solver moves any corner so that phase four (§7) can resample the
@@ -443,7 +448,7 @@ impl LoopMesh {
                             match self.one_seam_slide_dir(fv, &e_new_to_split, &e_old_to_split) {
                                 Some(slide) => {
                                     let cos = tangent.dot(slide).abs();
-                                    if cos > 1.0e-6 {
+                                    if cos >= PERPENDICULAR_COSINE {
                                         slide / cos
                                     } else {
                                         slide
@@ -504,7 +509,7 @@ impl LoopMesh {
                                     let dot_a = tangent_a.dot(slide).abs();
                                     let dot_b = tangent_b.dot(slide).abs();
                                     let cos = dot_a.min(dot_b);
-                                    if cos > 1.0e-6 {
+                                    if cos >= PERPENDICULAR_COSINE {
                                         slide / cos
                                     } else {
                                         slide
@@ -517,7 +522,7 @@ impl LoopMesh {
                                 let bisector = (tangent_a + tangent_b).normalize_or_zero();
                                 if params.use_even_offset {
                                     let cos_half = tangent_a.dot(bisector).abs();
-                                    if cos_half > 1.0e-6 {
+                                    if cos_half >= PERPENDICULAR_COSINE {
                                         bisector / cos_half
                                     } else {
                                         bisector
@@ -758,9 +763,8 @@ impl LoopMesh {
             self.inset_merge_corner_loops(face_tag, &wall_side_edges);
         }
 
-        // Phase 6: depth pass (INSET.md §8). Lift every tagged-region vertex
-        // along its shell normal — the area-less normal averaged from the
-        // seam loops on tagged faces touching the vertex.
+        // Phase 6: depth pass (INSET.md §8). Lift every vertex of the input
+        // `faces`, which under `use_outset` are not the tagged ones (§9).
         //
         // When `use_even_offset` is set, the displacement along the shell
         // normal is scaled by the curved-surface shell factor
@@ -771,21 +775,27 @@ impl LoopMesh {
         // two-pass scratch-buffer structure (§8 step 6) preserves: positions
         // are not written back until every factor has been measured.
         if params.depth != 0.0 {
-            self.inset_depth_pass(face_tag, &split_edges, &endpoint_tagged_v, &params);
+            self.inset_depth_pass(
+                faces,
+                &split_edges,
+                &endpoint_tagged_v,
+                &endpoint_untagged_v,
+                &params,
+            );
         }
 
         self.pop_face_op_flag_layer(face_tag);
         InsetRegionResult { wall_faces }
     }
 
-    /// INSET.md §8 — lift every tagged-region vertex (seam boundary *and*
+    /// INSET.md §8 — lift every vertex of the input `faces` (seam boundary *and*
     /// interior) along its depth normal.
     ///
-    /// Seam-edge endpoints get a freshly-averaged shell normal (§8 steps 1–3:
-    /// the area-less sum of incident tagged seam loops' face normals). Interior
-    /// tagged verts have no incident seam edge, so steps 1–3 never visit them
-    /// (the step-5 note in §8): they lift along their *incoming, un-recomputed*
-    /// vertex normal as it stood entering the depth pass.
+    /// The seam-edge endpoints on the tagged side get a freshly-averaged shell
+    /// normal (§8 steps 1–3: the area-less sum of incident tagged seam loops' face
+    /// normals). Every other lifted vertex moves along its *incoming, un-recomputed*
+    /// vertex normal: an interior one, which steps 1–3 never visit (the step-5 note
+    /// in §8), and under `use_outset` the input side of a separated seam vertex (§9).
     ///
     /// The `use_relative_offset` length scale (§8.1) is the average of incident
     /// seam-edge pre-inset lengths for a boundary vert; for an interior vert
@@ -793,54 +803,68 @@ impl LoopMesh {
     /// only when its three gates hold.
     fn inset_depth_pass(
         &mut self,
-        face_tag: crate::op_flags::FaceOpFlagLayer,
+        faces: &[FaceKey],
         split_edges: &[SplitEdge],
         endpoint_tagged_v: &HashMap<(usize, usize), VertexKey>,
+        endpoint_untagged_v: &HashMap<(usize, usize), VertexKey>,
         params: &InsetRegionParams<'_>,
     ) {
-        // Step 4: re-tag every vertex of every tagged face — boundary *and*
-        // interior, this time. The tagged faces still carry `face_tag` after
-        // the surgery (the inset face rode onto the new boundary), so their
-        // live corner verts are the tagged-region vertex set.
-        let mut tagged_verts: std::collections::HashSet<VertexKey> =
+        // Step 4: the region is the vertices and edges of the input faces, whose
+        // keys survive the surgery. Under `use_outset` the input side of a seam is
+        // its `e_old`, which keeps its tag from §4.2.
+        let mut region_verts: std::collections::HashSet<VertexKey> =
             std::collections::HashSet::new();
-        let mut tagged_edges: std::collections::HashSet<EdgeKey> = std::collections::HashSet::new();
-        for f in self.face_keys() {
-            if !self.face_op_flag_test(face_tag, f, 0) {
-                continue;
-            }
-            let mut it = self.face_loops(f);
+        let mut region_edges: std::collections::HashSet<EdgeKey> = std::collections::HashSet::new();
+        for &face in faces {
+            let mut it = self.face_loops(face);
             while let Some(l) = it.next(self) {
-                tagged_verts.insert(self.loop_vertex(l));
-                tagged_edges.insert(self.loop_edge(l));
+                region_verts.insert(self.loop_vertex(l));
+                region_edges.insert(self.loop_edge(l));
             }
+        }
+        if params.use_outset {
+            region_edges.extend(split_edges.iter().map(|split| split.e_old));
         }
 
         // Steps 1–3 (shell normal) and the boundary half of §8.1 (seam-length
-        // average), accumulated per seam-edge endpoint on its tagged side.
+        // average), accumulated per seam-edge endpoint on its tagged side. Both
+        // halves of a seam carry its length (§8.1), and under `use_outset` the
+        // lifted vertices are on the untagged one.
         let mut shell_normal: HashMap<VertexKey, Vec3> = HashMap::new();
         let mut seam_len_sum: HashMap<VertexKey, (f32, u32)> = HashMap::new();
+        let mut add_seam_length = |vertex: VertexKey, length: f32| {
+            let entry = seam_len_sum.entry(vertex).or_insert((0.0, 0));
+            entry.0 += length;
+            entry.1 += 1;
+        };
         for (i, s) in split_edges.iter().enumerate() {
-            let v0 = endpoint_tagged_v.get(&(i, 0)).copied().unwrap_or(s.v0);
-            let v1 = endpoint_tagged_v.get(&(i, 1)).copied().unwrap_or(s.v1);
             let face_normal = self.face_normal(s.face);
-            for &v in &[v0, v1] {
-                *shell_normal.entry(v).or_insert(Vec3::ZERO) += face_normal;
-                let entry = seam_len_sum.entry(v).or_insert((0.0, 0));
-                entry.0 += s.length;
-                entry.1 += 1;
+            for (role, original) in [s.v0, s.v1].into_iter().enumerate() {
+                let tagged = endpoint_tagged_v
+                    .get(&(i, role))
+                    .copied()
+                    .unwrap_or(original);
+                *shell_normal.entry(tagged).or_insert(Vec3::ZERO) += face_normal;
+                add_seam_length(tagged, s.length);
+                if params.use_outset {
+                    let untagged = endpoint_untagged_v
+                        .get(&(i, role))
+                        .copied()
+                        .unwrap_or(original);
+                    add_seam_length(untagged, s.length);
+                }
             }
         }
 
         // §8.1 interior-vert length relaxation, gated on all three conditions
         // (depth ≠ 0 holds here, `use_relative_offset` on, and ≥1 interior
-        // tagged vert with no incident seam edge). Built once per call whenever
+        // region vert with no incident seam edge). Built once per call whenever
         // `use_relative_offset` is on; the third gate is checked inside.
         let interior_lengths = if params.use_relative_offset {
             self.relax_interior_seam_lengths(
                 split_edges,
-                &tagged_verts,
-                &tagged_edges,
+                &region_verts,
+                &region_edges,
                 &seam_len_sum,
             )
         } else {
@@ -849,19 +873,11 @@ impl LoopMesh {
 
         // Step 5 → scratch buffer; step 6 writes back after every factor has
         // been measured against the pre-depth geometry (§8.2.5).
-        let mut moves: Vec<(VertexKey, Vec3)> = Vec::with_capacity(tagged_verts.len());
-        for &v in &tagged_verts {
-            let is_seam_vert = seam_len_sum.contains_key(&v);
-            // Boundary verts lift along their freshly-averaged shell normal;
-            // interior verts along their incoming, un-recomputed `v.no`.
-            let normal = if is_seam_vert {
-                shell_normal
-                    .get(&v)
-                    .copied()
-                    .unwrap_or(Vec3::ZERO)
-                    .normalize_or_zero()
-            } else {
-                self.vertex_normal(v)
+        let mut moves: Vec<(VertexKey, Vec3)> = Vec::with_capacity(region_verts.len());
+        for &v in &region_verts {
+            let normal = match shell_normal.get(&v) {
+                Some(sum) => sum.normalize_or_zero(),
+                None => self.vertex_normal(v),
             };
 
             let scale = if params.use_relative_offset {
@@ -895,7 +911,7 @@ impl LoopMesh {
         }
     }
 
-    /// INSET.md §8.1 — the relaxed length scale for interior tagged verts
+    /// INSET.md §8.1 — the relaxed length scale for interior region verts
     /// (no incident seam edge).
     ///
     /// Seam verts seed the work list with their own seam-length average, in
@@ -912,8 +928,8 @@ impl LoopMesh {
     fn relax_interior_seam_lengths(
         &self,
         split_edges: &[SplitEdge],
-        tagged_verts: &std::collections::HashSet<VertexKey>,
-        tagged_edges: &std::collections::HashSet<EdgeKey>,
+        region_verts: &std::collections::HashSet<VertexKey>,
+        region_edges: &std::collections::HashSet<EdgeKey>,
         seam_len_sum: &HashMap<VertexKey, (f32, u32)>,
     ) -> HashMap<VertexKey, f32> {
         enum Relax {
@@ -921,7 +937,7 @@ impl LoopMesh {
             Final(f32),
         }
 
-        if tagged_verts.iter().all(|v| seam_len_sum.contains_key(v)) {
+        if region_verts.iter().all(|v| seam_len_sum.contains_key(v)) {
             return HashMap::new();
         }
 
@@ -936,18 +952,18 @@ impl LoopMesh {
         }
         seam_edges.sort_unstable_by_key(|edge| edge.as_usize());
 
-        let mut state: HashMap<VertexKey, Relax> = HashMap::with_capacity(tagged_verts.len());
-        let mut work: Vec<VertexKey> = Vec::with_capacity(tagged_verts.len());
+        let mut state: HashMap<VertexKey, Relax> = HashMap::with_capacity(region_verts.len());
+        let mut work: Vec<VertexKey> = Vec::with_capacity(region_verts.len());
         for &edge in &seam_edges {
             for vertex in self.edge_vertices(edge) {
-                if !tagged_verts.contains(&vertex) || state.contains_key(&vertex) {
+                if !region_verts.contains(&vertex) || state.contains_key(&vertex) {
                     continue;
                 }
                 debug_assert!(
                     seam_len_sum
                         .get(&vertex)
                         .is_some_and(|&(_, count)| count >= 1),
-                    "every seed is a tagged seam-edge endpoint with a seam-length entry"
+                    "every seed is a seam-edge endpoint with a seam-length entry"
                 );
                 let (seam_sum, seam_count) = seam_len_sum[&vertex];
                 let seam_average = seam_sum / seam_count as f32;
@@ -977,12 +993,12 @@ impl LoopMesh {
                 *slot = Relax::Final(value);
 
                 for edge in self.vertex_disk_iter(vertex) {
-                    if !tagged_edges.contains(&edge) {
+                    if !region_edges.contains(&edge) {
                         continue;
                     }
                     let [a, b] = self.edge_vertices(edge);
                     let neighbour = if a == vertex { b } else { a };
-                    if !tagged_verts.contains(&neighbour) {
+                    if !region_verts.contains(&neighbour) {
                         continue;
                     }
                     match state.get_mut(&neighbour) {
@@ -1097,19 +1113,18 @@ impl LoopMesh {
     ///                     Σ_f  corner_angle(f, v)
     /// ```
     ///
-    /// `vertex_normal` is the per-vertex shell normal already built in §8 steps
-    /// 1–3 (assumed unit-length, as is each face normal). `corner_angle(f, v)`
+    /// `vertex_normal` is the direction `v` will move along: the shell normal of §8
+    /// steps 1–3 where they built one, else the normal `v` came in with. It is
+    /// assumed unit-length, as is each face normal. `corner_angle(f, v)`
     /// is the interior angle of `f` at `v` — the unsigned angle ∠(prev, v, next)
-    /// in `[0, π]` measured at `v`'s current (pre-depth) position.
+    /// in `[0, π]` measured at `v`'s current (pre-depth) position. A corner with one side
+    /// of no length weighs 60°, and one with two weighs nothing (§8.2.3).
     ///
     /// Two guards keep the result finite and `≥ 1` (§8.2.3): the per-face
     /// factor is clamped to `1` when the move direction is near-tangent to the
-    /// face (`|dot| < EPS`), and the whole factor falls back to `1` when the
-    /// total corner angle is zero (a fully collapsed corner with no weight to
-    /// average).
+    /// face (`|dot| < 1e-8`), and the whole factor falls back to `1` when the
+    /// total corner angle is zero (no weight to average).
     fn shell_factor_at(&self, v: VertexKey, vertex_normal: Vec3) -> f32 {
-        const TANGENT_EPS: f32 = 1.0e-6;
-
         let mut accumulated_shell = 0.0_f32;
         let mut accumulated_angle = 0.0_f32;
 
@@ -1133,11 +1148,11 @@ impl LoopMesh {
                 let apex = self.vertex_position(v);
                 let previous = self.vertex_position(self.loop_vertex(self.loop_prev(corner_loop)));
                 let next = self.vertex_position(self.loop_vertex(self.loop_next(corner_loop)));
-                let corner_angle = (previous - apex).angle_between(next - apex);
+                let corner_angle = unit_chord_angle_between(previous - apex, next - apex);
 
                 let face_normal = self.face_normal(face);
                 let cosine = vertex_normal.dot(face_normal).abs();
-                let per_face_shell = if cosine < TANGENT_EPS {
+                let per_face_shell = if cosine < PERPENDICULAR_COSINE {
                     1.0
                 } else {
                     1.0 / cosine
@@ -3019,6 +3034,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn even_offset_scales_a_slide_whose_cosine_is_above_1e_8() {
+        // §5.2, §5.6: at the origin the corner slides along the boundary edge, whose
+        // cosine to the seam tangent `-X` is 1e-7, so the slide is scaled by 1e7.
+        let mut mesh = LoopMesh::new();
+        let verts = [
+            Vec3::new(-1.0e-7, 1.0, 0.0),
+            Vec3::ZERO,
+            Vec3::Y,
+            Vec3::new(-1.0, 1.0, 0.0),
+            Vec3::X,
+            Vec3::new(1.0, 1.0, 0.0),
+        ]
+        .map(|position| mesh.create_vertex(position));
+        let tagged = mesh.face_create_verts(
+            &[verts[0], verts[1], verts[2], verts[3]],
+            FaceCreateFlags::NONE,
+        );
+        let untagged = mesh.face_create_verts(
+            &[verts[1], verts[4], verts[5], verts[2]],
+            FaceCreateFlags::NONE,
+        );
+        for face in [tagged, untagged] {
+            mesh.faces.get_mut(face).normal = Vec3::Z;
+        }
+        mesh.inset_region(
+            &[tagged],
+            InsetRegionParams {
+                thickness: 0.1,
+                use_boundary: false,
+                ..Default::default()
+            },
+        );
+        let farthest = mesh
+            .vertices
+            .iter()
+            .map(|vertex| mesh.vertex_position(vertex).y)
+            .fold(0.0, f32::max);
+        assert!(
+            (farthest / 1.0e6 - 1.0).abs() < 1.0e-4,
+            "slid {farthest}, expected 1e6"
+        );
+    }
+
     // ---- Depth pass: curved-surface shell factor (INSET.md §8.2) ----
 
     /// Build a "tent" of two quads sharing the ridge edge `r0–r1`, each plane
@@ -3128,6 +3187,124 @@ mod tests {
                 (factor - expected).abs() < 1.0e-4,
                 "tilt {tilt_deg}°: shell factor {factor} should be 1/cos(half-dihedral) {expected}"
             );
+        }
+    }
+
+    /// Two quads meeting only at a vertex at the origin. The first subtends 90° there
+    /// and carries the normal `+Z`. The second runs from the vertex to `next` and comes
+    /// back to it from `previous`, and carries a normal whose per-face factor along
+    /// `+Z` is 1.25.
+    fn two_corners_at_origin(previous: Vec3, next: Vec3) -> (LoopMesh, VertexKey) {
+        let mut mesh = LoopMesh::new();
+        let apex = mesh.create_vertex(Vec3::ZERO);
+        let normals = [Vec3::Z, Vec3::new(0.6, 0.0, 0.8)];
+        let outlines = [
+            [Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y],
+            [next, Vec3::new(-1.0, -1.0, 0.0), previous],
+        ];
+        for (normal, outline) in normals.into_iter().zip(outlines) {
+            let [second, third, fourth] = outline.map(|position| mesh.create_vertex(position));
+            let face =
+                mesh.face_create_verts(&[apex, second, third, fourth], FaceCreateFlags::NONE);
+            mesh.faces.get_mut(face).normal = normal;
+        }
+        (mesh, apex)
+    }
+
+    #[test]
+    fn shell_factor_weighs_a_corner_with_one_side_of_no_length_as_sixty_degrees() {
+        // §8.2.3: a side has no length when its squared length is at most 1e-35, a
+        // length of about 3.16e-18. Just above that the corner weighs its own 90°.
+        let sixty_degrees = (90.0 + 1.25 * 60.0) / (90.0 + 60.0);
+        let ninety_degrees = (90.0 + 1.25 * 90.0) / (90.0 + 90.0);
+        for (side_length, expected) in [
+            (0.0, sixty_degrees),
+            (3.0e-18, sixty_degrees),
+            (3.3e-18, ninety_degrees),
+        ] {
+            let short_side = Vec3::new(0.0, -side_length, 0.0);
+            for (previous, next) in [(Vec3::NEG_X, short_side), (short_side, Vec3::NEG_X)] {
+                let (mesh, apex) = two_corners_at_origin(previous, next);
+                let factor = mesh.shell_factor_at(apex, Vec3::Z);
+                assert!(
+                    (factor - expected).abs() < 1.0e-6,
+                    "a side of length {side_length}: factor {factor}, expected {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shell_factor_gives_a_corner_with_two_sides_of_no_length_no_weight() {
+        // §8.2.3: only the 90° corner is left, whose per-face factor is 1.
+        let (mesh, apex) = two_corners_at_origin(Vec3::ZERO, Vec3::ZERO);
+        assert_eq!(mesh.shell_factor_at(apex, Vec3::Z), 1.0);
+
+        // With no weight at all the factor is 1, not the lone corner's 1.25.
+        let mut collapsed = LoopMesh::new();
+        let face = create_face_from_verts(&mut collapsed, &[Vec3::ZERO; 4]);
+        collapsed.faces.get_mut(face).normal = Vec3::new(0.6, 0.0, 0.8);
+        let corner = collapsed.loop_vertex(collapsed.faces.get(face).first_edge_loop);
+        assert_eq!(collapsed.shell_factor_at(corner, Vec3::Z), 1.0);
+    }
+
+    #[test]
+    fn shell_factor_clamps_a_face_only_below_a_cosine_of_1e_8() {
+        for (cosine, expected) in [(1.0e-7_f32, 1.0e7_f32), (1.0e-9, 1.0)] {
+            let mut mesh = LoopMesh::new();
+            let face = create_face_from_verts(&mut mesh, &[Vec3::ZERO, Vec3::X, Vec3::Y]);
+            mesh.faces.get_mut(face).normal = Vec3::new(1.0, 0.0, cosine);
+            let corner = mesh.loop_vertex(mesh.faces.get(face).first_edge_loop);
+            let factor = mesh.shell_factor_at(corner, Vec3::Z);
+            assert!(
+                (factor / expected - 1.0).abs() < 1.0e-5,
+                "cosine {cosine}: factor {factor}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn outset_depth_lifts_the_input_faces_and_not_the_surround() {
+        // §9: under outset the depth pass still lifts the vertices of the input faces,
+        // the interior one included. Every edge is 2 long, so `use_relative_offset`
+        // doubles the lift of all nine (§8.1).
+        let lines = [0.0_f32, 2.0, 4.0, 6.0, 8.0];
+        let depth = 0.5_f32;
+        for (use_relative_offset, expected_lift) in [(false, depth), (true, 2.0 * depth)] {
+            let mut mesh = LoopMesh::new();
+            let (faces, _) = make_graded_grid(&mut mesh, &lines, &lines);
+            let block = [faces[5], faces[6], faces[9], faces[10]];
+            mesh.mesh_normals_update();
+            mesh.inset_region(
+                &block,
+                InsetRegionParams {
+                    thickness: 0.1,
+                    depth,
+                    use_even_offset: false,
+                    use_relative_offset,
+                    use_outset: true,
+                    ..Default::default()
+                },
+            );
+            mesh.validate_topology();
+
+            let mut block_verts: Vec<VertexKey> = Vec::new();
+            for face in block {
+                let mut loops = mesh.face_loops(face);
+                while let Some(corner) = loops.next(&mesh) {
+                    block_verts.push(mesh.loop_vertex(corner));
+                }
+            }
+            for vertex in mesh.vertices.iter() {
+                let height = mesh.vertex_position(vertex).z;
+                let in_block = block_verts.contains(&vertex);
+                let expected = if in_block { expected_lift } else { 0.0 };
+                assert!(
+                    (height - expected).abs() < 1.0e-6,
+                    "relative {use_relative_offset}, in the input {in_block}: \
+                     height {height}, expected {expected}"
+                );
+            }
         }
     }
 
@@ -3651,7 +3828,7 @@ mod tests {
             // Per-face shell term as `shell_factor_at` computes it (§8.2.2/§8.2.3).
             let per_face_shell = |normal: Vec3| -> f32 {
                 let cosine = vertex_normal.dot(normal).abs();
-                if cosine < 1.0e-6 {
+                if cosine < super::PERPENDICULAR_COSINE {
                     1.0
                 } else {
                     1.0 / cosine

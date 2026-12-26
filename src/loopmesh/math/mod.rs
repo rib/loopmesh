@@ -4,9 +4,13 @@
 //! tracked under `bmesh-parity/prerequisites/`. Unlike the comp-geom `geom`
 //! module, these are pure linear-algebra/numeric helpers with no mesh topology.
 
+mod direction;
 mod interp;
 mod sparse_solve;
 
+pub(crate) use direction::{
+    normalise_at_direction_floor, unit_chord_angle_between, DIRECTION_FLOOR_SQ,
+};
 pub(crate) use interp::{lerp_one_term, lerp_two_term};
 
 pub use sparse_solve::{SparseCholesky, SparseSolveError};

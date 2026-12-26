@@ -202,41 +202,6 @@ pub(super) struct SlideRecord {
 /// relative epsilon here is a divergence.
 pub(super) const SLIDE_CLAMP_GAP: f32 = 5.0e-5;
 
-/// Floor of the slide direction's normalisation, stated on the **squared** length
-/// (BEVEL.md §4.1). At or below it the two endpoints are the same `f32` point and
-/// there is no direction to slide along, so the placement collapses onto `v`
-/// rather than emitting a non-finite coordinate.
-pub(super) const SLIDE_DIRECTION_FLOOR_SQ: f32 = 1.0e-35;
-
-/// BEVEL.md §7.6.2's document-wide `normalise`: the unit vector, or the **zero**
-/// vector at or below the shared direction floor. Never a non-finite coordinate, and
-/// never a substituted axis — a caller that scales this by a distance therefore
-/// leaves its base point exactly where it was, which is the derived (not stipulated)
-/// answer for a degenerate input on both halves of the near-collinear ladder.
-///
-/// The floor is [`SLIDE_DIRECTION_FLOOR_SQ`], stated on the squared length, and it is
-/// the same constant §4.1 states for the slide direction. Every §7.6.2 normalisation —
-/// both offset-line perpendiculars in each of the three sector cases, and the ladder's
-/// straight-through push — routes through here, so the floor is stated once.
-///
-/// The arithmetic is stated, not incidental (§7.6.2 "The arithmetic, not just the
-/// floor"): the guarded quantity is the **squared** length, the test is a **strict**
-/// `>` so a squared length exactly on the floor takes the zero branch, and above the
-/// floor the unit vector is a **scaling** — one `sqrt`, one scalar reciprocal,
-/// multiplied into all three components. Spelling it as three per-component divisions
-/// is a different computation (one correctly rounded division each, against one
-/// rounding for the reciprocal plus one per component), and although the two agree to
-/// within an ulp per component, §7.6.2's offset lines feed a solve that amplifies that
-/// ulp into a whole canonical quantum on 2.5% of shallow planar sectors.
-pub(super) fn normalise_at_direction_floor(vector: Vec3) -> Vec3 {
-    let length_squared = vector.length_squared();
-    if length_squared > SLIDE_DIRECTION_FLOOR_SQ {
-        vector * (1.0 / length_squared.sqrt())
-    } else {
-        Vec3::ZERO
-    }
-}
-
 /// The one shared slide primitive (BEVEL.md §4.1): place a vertex `distance` from
 /// `vertex` along the edge running to `far`.
 ///
@@ -262,7 +227,7 @@ pub(super) fn normalise_at_direction_floor(vector: Vec3) -> Vec3 {
 pub(super) fn slide_along_edge(vertex: Vec3, far: Vec3, distance: f32) -> Vec3 {
     let toward_far = far - vertex;
     let length_squared = toward_far.length_squared();
-    if length_squared <= SLIDE_DIRECTION_FLOOR_SQ {
+    if length_squared <= DIRECTION_FLOOR_SQ {
         return vertex;
     }
     let edge_length = length_squared.sqrt();

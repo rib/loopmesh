@@ -845,7 +845,7 @@ pub(super) struct DropCandidate {
 /// consistent local sector normal for a case-3 offset-line perpendicular.
 ///
 /// The unitisation is §7.6.2's shared `normalise` — one reciprocal scaled into three
-/// components, never three divisions, on [`SLIDE_DIRECTION_FLOOR_SQ`]. This normal is
+/// components, never three divisions, on [`DIRECTION_FLOOR_SQ`]. This normal is
 /// what the offset-line perpendicular is rotated about, so its last bits reach the base
 /// points and land on the guide's normalisation axis.
 ///

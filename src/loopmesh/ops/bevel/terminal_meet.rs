@@ -216,7 +216,7 @@ pub(super) fn terminal_leg_meet(meet: TerminalLegMeet) -> TerminalPlacement {
                 // It is not actually unreachable. This is the operator's one surviving
                 // hand-rolled `normalise`: the floor is `f32::EPSILON` on the **unsquared**
                 // length with the `<=` sense, against `normalise_at_direction_floor`'s
-                // `SLIDE_DIRECTION_FLOOR_SQ` on the squared length with `>`. And because
+                // `DIRECTION_FLOOR_SQ` on the squared length with `>`. And because
                 // `dir_first` / `dir_second` are **raw**, the guard scales with the mesh:
                 // at a world scale of `~1e-4` an ordinary right-angle terminal crosses to
                 // `~1e-8` and is diverted here with `direction_angle` nowhere near regime 1.
