@@ -14,7 +14,9 @@ impl LoopMesh {
     /// Every attribute layer is copied, none blended
     /// (`bmesh-guides/RADIAL_EDGE_STRUCTURE.md` §10.1): the vertex from
     /// `tail_vertex`, the new edge from `edge`, and each new loop from the loop
-    /// before it in its face.
+    /// before it in its face. The new vertex also copies `tail_vertex`'s stored
+    /// normal, and both new elements copy their source's flags except selection,
+    /// so they come out unselected but tagged as the source is (§10).
     pub fn euler_split_edge_make_vert(
         &mut self,
         tail_vertex: VertexKey,
@@ -33,9 +35,7 @@ impl LoopMesh {
         let tv_pos = self.vertices.get(tail_vertex).position;
 
         // 1) Create the new vertex. Its disk is empty.
-        let v_new = self.create_vertex(tv_pos);
-        self.vertex_attribs
-            .copy_into(v_new.as_usize(), tail_vertex.as_usize());
+        let v_new = self.create_vertex_from_example(tv_pos, tail_vertex);
 
         // 2) Migrate `edge`'s endpoint from tail_vertex to v_new *before* the
         //    fresh half exists, so the retained half reaches the still-empty
@@ -60,6 +60,7 @@ impl LoopMesh {
         let e_new = self.create_edge([tail_vertex, v_new], EdgeCreateFlags::NONE);
         self.edge_attribs
             .copy_into(e_new.as_usize(), edge.as_usize());
+        self.edges.get_mut(e_new).eflags = self.edges.get(edge).eflags & !ElementFlags::SELECTED;
 
         // 4) Split the radial cycle, walking it in §6.2 order — forward from
         //    the edge's radial entry (§8.1 step 4). The walk order is the order
@@ -402,6 +403,43 @@ mod tests {
                     .get_f32(blended_corner, corner.as_usize())),
                 [Some(0.125), Some(0.875)]
             );
+        }
+    }
+
+    /// `RADIAL_EDGE_STRUCTURE.md` §10: the new vertex copies `tail`'s stored
+    /// normal and the new edge the split edge's flags, tags included. Neither
+    /// comes out selected.
+    #[test]
+    fn semv_copies_the_normal_and_every_flag_but_selection() {
+        for split_from_start in [true, false] {
+            let mut fixture = OpposedTriangles::new();
+            let (tail, far) = if split_from_start {
+                (fixture.start, fixture.end)
+            } else {
+                (fixture.end, fixture.start)
+            };
+            let edge = fixture.edge;
+            let mesh = &mut fixture.mesh;
+            let tail_normal = Vec3::new(0.0, 0.6, 0.8);
+            mesh.set_vertex_normal(tail, tail_normal);
+            mesh.set_vertex_normal(far, Vec3::X);
+            let tail_flags = ElementFlags::HIDDEN | ElementFlags::TAG0 | ElementFlags::TAG2;
+            let edge_flags = ElementFlags::HIDDEN | ElementFlags::TAG1;
+            mesh.vertices.get_mut(tail).eflags = tail_flags | ElementFlags::SELECTED;
+            mesh.vertices.get_mut(far).eflags = ElementFlags::TAG1;
+            mesh.edges.get_mut(edge).eflags = edge_flags | ElementFlags::SELECTED;
+
+            let (v_new, e_new) = mesh.euler_split_edge_make_vert(tail, edge);
+
+            assert_eq!(
+                (mesh.vert_flags(v_new), mesh.edge_flags(e_new)),
+                (tail_flags, edge_flags),
+                "split from start: {split_from_start}"
+            );
+            assert_eq!(mesh.vertex_normal(v_new), tail_normal);
+            assert_eq!(mesh.vert_flags(tail), tail_flags | ElementFlags::SELECTED);
+            assert_eq!(mesh.vert_flags(far), ElementFlags::TAG1);
+            assert_eq!(mesh.edge_flags(edge), edge_flags | ElementFlags::SELECTED);
         }
     }
 }

@@ -24,7 +24,7 @@ impl LoopMesh {
     ///
     /// The operator splits the **transverse** edges that cross the selection —
     /// each split drops a new vert coincident with its junction vert at
-    /// `t = 1.0` (no displacement, §3.3) — then re-splits the touched
+    /// `t = 1.0` (to within the cut's rounding, §3.3) — then re-splits the touched
     /// non-triangle faces so each flanking rail becomes a real edge loop (§3.4).
     /// `use_cap_endpoint` decides what happens at the **open ends** of the
     /// selection: `true` carries the rails around the endpoint with a short cap
@@ -104,7 +104,7 @@ impl LoopMesh {
 
         // ---- Phase 3 (§3.3): split the transverse edges. ----
         // For each mixed vert, split every untagged incident edge at t = 1.0
-        // from the mixed vert (coincident), tagging the faces each crosses.
+        // from its far endpoint, tagging the faces each crosses.
         // The tagged-edge count distinguishes through (>=2) from endpoint (==1)
         // junctions; endpoint junctions drive the §5 cap logic.
         let mut endpoint_junction: Vec<bool> = Vec::with_capacity(mixed.len());
@@ -121,15 +121,16 @@ impl LoopMesh {
                 for f in self.edge_face_keys(edge) {
                     self.face_op_flag_set(tagged_faces, f, BIT_TAGGED_FACE);
                 }
-                // §3.3 / §7: split at `t = 1.0` from the far endpoint — i.e.
-                // coincident with the mixed/selection vert `v`. In `edge_split`
-                // terms `v` is the near vertex and `fac = 0.0` places the new
-                // vert on top of it, so the rail vert copies all of `v`'s
-                // per-vert customdata. Each new corner blends to its own face's
-                // corner at `v`, but in a layer that does not interpolate it
-                // copies the corner before it, which is the one at the far
-                // endpoint in a face that runs toward `v`.
-                let (v_new, _e_new) = self.edge_split(edge, v, 0.0);
+                // §3.3 / §7: which end the cut is measured from shows in the
+                // result. The rail vert takes every layer from `v`, which it
+                // lies on, but its flags from the far endpoint. `edge` stays on
+                // `v` as the short piece, and the new edge is the long one.
+                let far = self
+                    .edges
+                    .get(edge)
+                    .other_vertex(v)
+                    .expect("an edge in v's disk ends at v");
+                let (v_new, _e_new) = self.edge_split(edge, far, 1.0);
                 self.vert_op_flag_set(new_verts, v_new, BIT_NEW_VERT);
             }
             endpoint_junction.push(tagged_count == 1);
@@ -842,6 +843,116 @@ mod tests {
                 threaded,
                 "rail threads a vert coincident with run vert {label}"
             );
+        }
+    }
+
+    fn row_edges(mesh: &LoopMesh, row: &[VertexKey]) -> Vec<EdgeKey> {
+        row.windows(2)
+            .map(|ends| mesh.query_edge_exists(ends[0], ends[1]).unwrap())
+            .collect()
+    }
+
+    /// The verts not in `before`, each with its edges to verts that are.
+    fn new_verts_with_old_neighbours(
+        mesh: &LoopMesh,
+        before: &[VertexKey],
+    ) -> Vec<(VertexKey, Vec<(EdgeKey, VertexKey)>)> {
+        mesh.vert_keys()
+            .into_iter()
+            .filter(|vert| !before.contains(vert))
+            .map(|vert| {
+                let neighbours = mesh
+                    .vertex_disk_iter(vert)
+                    .map(|edge| (edge, mesh.edges.get(edge).other_vertex(vert).unwrap()))
+                    .filter(|(_, other)| before.contains(other))
+                    .collect();
+                (vert, neighbours)
+            })
+            .collect()
+    }
+
+    /// §3.3 — each transverse edge is cut from the end off the row, so that end
+    /// gives the new vert its flags, and both pieces are flagged as the edge was.
+    #[test]
+    fn rail_verts_take_their_flags_from_the_end_off_the_row() {
+        let (mut mesh, v) = grid(3, 3);
+        let off_row_flags = ElementFlags::HIDDEN | ElementFlags::TAG0;
+        let transverse_flags = ElementFlags::HIDDEN | ElementFlags::SELECTED;
+        for column in 0..=3 {
+            mesh.vertices.get_mut(v[2][column]).eflags =
+                ElementFlags::SELECTED | ElementFlags::TAG1;
+            for off_row in [v[1][column], v[3][column]] {
+                mesh.vertices.get_mut(off_row).eflags = off_row_flags | ElementFlags::SELECTED;
+                let transverse = mesh.query_edge_exists(v[2][column], off_row).unwrap();
+                mesh.edges.get_mut(transverse).eflags = transverse_flags;
+            }
+        }
+        let before = mesh.vert_keys();
+
+        let run = row_edges(&mesh, &v[2]);
+        mesh.offset_edgeloops(&run, false);
+
+        let new_verts = new_verts_with_old_neighbours(&mesh, &before);
+        assert_eq!(new_verts.len(), 8);
+        for (vert, pieces) in new_verts {
+            assert_eq!(mesh.vert_flags(vert), off_row_flags);
+            assert_eq!(pieces.len(), 2);
+            for (piece, _) in pieces {
+                assert_eq!(mesh.edge_flags(piece), transverse_flags);
+            }
+        }
+    }
+
+    /// §3.3 — a new vert keeps the rounding of its cut, `far + (row - far)`.
+    #[test]
+    fn rail_verts_keep_the_rounding_of_the_cut() {
+        let (mut mesh, v) = grid(3, 3);
+        for (row, y) in [(0, 2000.3), (1, 1000.1), (2, 0.1), (3, -1000.7)] {
+            for &vert in &v[row] {
+                let x = mesh.vertex_position(vert).x;
+                mesh.set_vertex_position(vert, Vec3::new(x, y, 0.0));
+            }
+        }
+        let before = mesh.vert_keys();
+
+        let run = row_edges(&mesh, &v[2]);
+        mesh.offset_edgeloops(&run, false);
+
+        let new_verts = new_verts_with_old_neighbours(&mesh, &before);
+        assert_eq!(new_verts.len(), 8);
+        let mut rounded_off_the_row = 0;
+        for (vert, pieces) in new_verts {
+            let (row_ends, far_ends): (Vec<_>, Vec<_>) = pieces
+                .iter()
+                .map(|&(_, other)| other)
+                .partition(|other| v[2].contains(other));
+            let [row, far] = [row_ends[0], far_ends[0]].map(|end| mesh.vertex_position(end));
+            let cut = far + (row - far);
+            assert_eq!(mesh.vertex_position(vert), cut);
+            rounded_off_the_row += usize::from(cut != row);
+        }
+        assert!(rounded_off_the_row > 0, "premise: a cut rounds off the row");
+    }
+
+    /// §3.3 — an edge between two selected rows is cut at both ends, the second
+    /// time on the piece the first cut left there.
+    #[test]
+    fn an_edge_between_two_rows_is_cut_at_each() {
+        let (mut mesh, v) = grid(3, 3);
+        let before = mesh.vert_keys();
+
+        let mut runs = row_edges(&mesh, &v[1]);
+        runs.extend(row_edges(&mesh, &v[2]));
+        mesh.offset_edgeloops(&runs, true);
+
+        mesh.validate_topology();
+        let new_verts = new_verts_with_old_neighbours(&mesh, &before);
+        for &row_vert in v[1].iter().chain(&v[2]) {
+            let cuts = new_verts
+                .iter()
+                .filter(|&&(vert, _)| mesh.vertex_position(vert) == mesh.vertex_position(row_vert))
+                .count();
+            assert_eq!(cuts, 2, "one cut on each side of the row");
         }
     }
 }

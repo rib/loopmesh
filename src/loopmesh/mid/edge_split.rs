@@ -12,6 +12,11 @@ impl LoopMesh {
     /// loops. The rest keep the raw split's copy
     /// (`bmesh-guides/RADIAL_EDGE_STRUCTURE.md` §10.1), except that at
     /// `fac >= 1` the vertex copies every layer of the far endpoint.
+    ///
+    /// The new vertex's stored normal and flags are `near_vertex`'s at every
+    /// `fac`, bar selection: it comes out unselected. The new edge copies every
+    /// flag of `edge`, selection included, which the raw split leaves clear
+    /// (§10).
     pub fn edge_split(
         &mut self,
         edge: EdgeKey,
@@ -28,6 +33,7 @@ impl LoopMesh {
 
         let (v_new, e_new) = self.euler_split_edge_make_vert(near_vertex, edge);
         self.set_vertex_position(v_new, lerp_one_term(p_near, p_far, fac));
+        self.edges.get_mut(e_new).eflags = self.edges.get(edge).eflags;
 
         // The raw split has already copied every layer, the vertex's from
         // `near_vertex`, which is all a vertex at `fac <= 0` takes. What follows
@@ -389,5 +395,44 @@ mod tests {
         assert_eq!(split_at(0.0).corner_row, [(4, 0.4)]);
         assert_eq!(split_at(1.0).corner_row, [(5, 0.5)]);
         assert_eq!(split_at(0.5).corner_row, [(4, 0.2), (5, 0.25)]);
+    }
+
+    /// `RADIAL_EDGE_STRUCTURE.md` §10: the new vertex's normal and flags are the
+    /// measured end's at every factor, though at a factor of 1 its layers are the
+    /// far end's. The new edge takes the split edge's flags, selection included.
+    #[test]
+    fn edge_split_copies_normal_and_flags_from_the_end_it_measures_from() {
+        for near_is_start in [true, false] {
+            for factor in [0.0, 0.25, 1.0] {
+                for edge_selection in [ElementFlags::SELECTED, ElementFlags::NONE] {
+                    let mut fixture = OpposedTriangles::new();
+                    let (near, far) = if near_is_start {
+                        (fixture.start, fixture.end)
+                    } else {
+                        (fixture.end, fixture.start)
+                    };
+                    let edge = fixture.edge;
+                    let mesh = &mut fixture.mesh;
+                    let near_normal = Vec3::new(0.0, 0.6, 0.8);
+                    mesh.set_vertex_normal(near, near_normal);
+                    mesh.set_vertex_normal(far, Vec3::X);
+                    let near_flags = ElementFlags::HIDDEN | ElementFlags::TAG0;
+                    let edge_flags = ElementFlags::HIDDEN | ElementFlags::TAG2 | edge_selection;
+                    mesh.vertices.get_mut(near).eflags = near_flags | ElementFlags::SELECTED;
+                    mesh.vertices.get_mut(far).eflags = ElementFlags::TAG1;
+                    mesh.edges.get_mut(edge).eflags = edge_flags;
+
+                    let (v_new, e_new) = mesh.edge_split(edge, near, factor);
+
+                    assert_eq!(
+                        (mesh.vert_flags(v_new), mesh.edge_flags(e_new)),
+                        (near_flags, edge_flags),
+                        "factor {factor}, near is start: {near_is_start}"
+                    );
+                    assert_eq!(mesh.vertex_normal(v_new), near_normal, "factor {factor}");
+                    assert_eq!(mesh.edge_flags(edge), edge_flags);
+                }
+            }
+        }
     }
 }

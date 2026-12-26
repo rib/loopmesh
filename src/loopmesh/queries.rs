@@ -222,6 +222,15 @@ impl LoopMesh {
         self.vertices.get(v).eflags.contains(ElementFlags::HIDDEN)
     }
 
+    /// Set or clear the vertex's persistent SELECTED header bit. Only this
+    /// vertex's flag changes: its edges and faces keep their own.
+    pub fn set_vert_selected(&mut self, v: VertexKey, selected: bool) {
+        self.vertices
+            .get_mut(v)
+            .eflags
+            .set(ElementFlags::SELECTED, selected);
+    }
+
     /// Read a vertex's persistent header flags (select / hide / tag) as the
     /// typed [`ElementFlags`] view. A freshly `create_vert`'d vertex carries no
     /// header flags — the value is [`ElementFlags::empty`] (CREATE_VERT.md
@@ -268,6 +277,23 @@ impl LoopMesh {
 
     pub fn is_edge_hidden(&self, e: EdgeKey) -> bool {
         self.edges.get(e).eflags.contains(ElementFlags::HIDDEN)
+    }
+
+    /// Set or clear the edge's persistent SELECTED header bit. Only this edge's
+    /// flag changes: its vertices and faces keep their own.
+    pub fn set_edge_selected(&mut self, e: EdgeKey, selected: bool) {
+        self.edges
+            .get_mut(e)
+            .eflags
+            .set(ElementFlags::SELECTED, selected);
+    }
+
+    /// Read an edge's persistent header flags (select / hide / tag) as the typed
+    /// [`ElementFlags`] view, mirroring [`LoopMesh::vert_flags`]. loopmesh's bit
+    /// layout is not asserted to match any other backend's: compare one named
+    /// flag at a time. Seam and sharp are attribute layers, not header flags.
+    pub fn edge_flags(&self, e: EdgeKey) -> ElementFlags {
+        self.edges.get(e).eflags
     }
 
     /// Set or clear the face's persistent HIDDEN header bit.
